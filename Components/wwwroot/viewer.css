@@ -102,6 +102,11 @@ p { margin: .75rem 0; }
 .resource-metrics { display: grid; flex: 0 1 auto; min-width: 0; margin: 0; gap: .03rem; font-variant-numeric: tabular-nums; }
 .resource-metrics div { display: flex; justify-content: space-between; flex-wrap: wrap; column-gap: .43rem; }
 .resource-metrics dd { font-weight: 600; margin: 0; }
+.timeline-metrics { flex: none; width: max-content; align-self: start; font-variant-numeric: tabular-nums; }
+.timeline-metrics th, .timeline-metrics td { padding: .07rem .27rem; white-space: nowrap; }
+.timeline-metrics thead th { font-size: .8rem; }
+.timeline-metrics tbody th { background: transparent; font-weight: 400; }
+.timeline-metrics td { font-weight: 600; }
 .disk-breakdown { flex: none; width: max-content; align-self: start; margin-inline: .13rem; font-size: .82rem;
     font-variant-numeric: tabular-nums; }
 .disk-breakdown th, .disk-breakdown td { padding: .08rem .28rem; }
@@ -135,10 +140,10 @@ p { margin: .75rem 0; }
 .resource-plot .guest { stroke: light-dark(#2d7050, #99e0aa); }
 .resource-plot .active { stroke: CanvasText; stroke-dasharray: 2 3; }
 .metric-key { display: inline-block; width: .65rem; margin-right: .25rem; vertical-align: .22em; border-top: 2px solid currentColor; }
-.resource-metrics .read .metric-key { color: light-dark(#195ba4, #98c6ff); }
-.resource-metrics .write .metric-key { color: light-dark(#8b3b8e, #ed94e9); }
-.resource-metrics .guest .metric-key { color: light-dark(#2d7050, #99e0aa); }
-.resource-metrics .active .metric-key { border-top-style: dotted; }
+.timeline-metrics .read .metric-key { color: light-dark(#195ba4, #98c6ff); }
+.timeline-metrics .write .metric-key { color: light-dark(#8b3b8e, #ed94e9); }
+.timeline-metrics .guest .metric-key { color: light-dark(#2d7050, #99e0aa); }
+.timeline-metrics .active .metric-key { border-top-style: dotted; }
 .chart-times { justify-content: space-between; font-size: .8rem; }
 .resource-icon { padding: 0 .15rem; min-width: 1.38rem; min-height: 1.38rem; line-height: 1; }
 .resource-actions { display: grid; gap: .1rem; margin-left: auto; align-content: start; }

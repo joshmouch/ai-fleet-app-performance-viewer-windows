@@ -2,6 +2,8 @@ using System.Text.Json;
 
 namespace PerformanceViewer.Components;
 
+public enum TimelineValues { Average, Peak, Both }
+
 public sealed class ViewerPreferences
 {
     public bool ShowCpu { get; set; } = true;
@@ -20,6 +22,7 @@ public sealed class ViewerPreferences
     public int MaxCards { get; set; } = 12;
     public int MaxRows { get; set; } = 20;
     public int? Band { get; set; } = 10;
+    public TimelineValues ChartValues { get; set; } = TimelineValues.Average;
     public string CpuSort { get; set; } = "impact";
     public string DiskSort { get; set; } = "impact";
 
@@ -35,6 +38,8 @@ public sealed class ViewerPreferences
         if (saved is not { Host: not null, HiddenGuests: not null, DiskLayout: not null } ||
             !Enum.IsDefined(saved.DiskLayout.Hierarchy))
             return null;
+
+        if (!Enum.IsDefined(saved.ChartValues)) saved.ChartValues = TimelineValues.Average;
 
         if (!root.TryGetProperty(nameof(DiskLayout), out _) &&
             root.TryGetProperty("Grouping", out var previous) && previous.ValueKind == JsonValueKind.Number &&

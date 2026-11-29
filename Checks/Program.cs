@@ -14,6 +14,21 @@ var raw = new Dictionary<FileIoKey, FileIoTotals>
 };
 var time = DateTimeOffset.UtcNow;
 var wholeSecond = new DateTimeOffset(time.UtcTicks / TimeSpan.TicksPerSecond * TimeSpan.TicksPerSecond, TimeSpan.Zero);
+ResourcePoint[] timeline =
+[
+    new(wholeSecond, new(Active: 20, Read: 90, Write: 10), 2),
+    new(wholeSecond.AddSeconds(6), new(Active: 80, Read: 12, Write: 38), 6),
+    new(wholeSecond.AddSeconds(7), new(Active: double.NaN, Read: 9000, Write: 9000), 0),
+    new(wholeSecond.AddSeconds(8), new(Active: double.NaN), 1)
+];
+Check(ResourcePoint.Summarize(timeline, reading => reading.Active) == (65, 80, 2),
+    "timeline average uses measured duration and its peak uses the highest available sample");
+Check(ResourcePoint.Summarize(timeline, reading => reading.Read) == (31.5, 90, 2) &&
+    ResourcePoint.Summarize(timeline, reading => reading.Write) == (31, 38, 2) &&
+    ResourcePoint.Summarize(timeline, reading => reading.Read + reading.Write) == (62.5, 100, 2),
+    "peak throughput uses read and write from the same sample and excludes invalid intervals");
+Check(ResourcePoint.Summarize(timeline, reading => reading.Hypervisor) == (null, null, 0),
+    "missing measurements have no average or peak");
 var fileSeconds = new WindowsDiskActivitySamples();
 fileSeconds.Record(wholeSecond.AddMilliseconds(212), 1, new() { ReadBytes = 78_302_208, Reads = 17 });
 fileSeconds.Advance(wholeSecond.AddSeconds(1));

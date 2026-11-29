@@ -17,7 +17,7 @@
             var diskCoverage = ReadDiskCoverage();
             <ResourceCard @key="scope.Id" Node="scope" Disk="Disk" Overview="true" Stored="Archive.Active" SelectedId="@selected"
                 VisibleChildren="ReadChildren" ReadHistory="ReadHistory" ReadDetails="ReadDetails"
-                EmptyCards="@EmptyCards" Breakdown="@ReadBreakdown()"
+                EmptyCards="@EmptyCards" Breakdown="@ReadBreakdown()" Values="Preferences.ChartValues"
                 OverviewContext="@diskCoverage.Label" OverviewContextHint="@diskCoverage.Hint"
                 BandPercent="@Math.Clamp(Preferences.Band ?? 0, 0, 100)" Selection="Select" Scope="ChangeScope"
                 SortChanged="ChangeSort"
@@ -64,6 +64,8 @@
     private ResourceScope? appliedScope;
     private string previousHost = "";
     private bool previousAllDisks;
+    private bool previousGuests = true;
+    private HashSet<ViewerPreferences.Guest> previousHiddenGuests = [];
     private bool wasArchived;
     private readonly HashSet<string> closedPanes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, List<ResourcePoint>> points = new(StringComparer.Ordinal);
@@ -124,7 +126,12 @@
     {
         if (!Visible) return;
         bool populationChanged = previousHost != Preferences.Host || Disk && previousAllDisks != Preferences.AllDisks;
-        if (populationChanged) points.Clear();
+        if (populationChanged || previousGuests != Preferences.Guests || !previousHiddenGuests.SetEquals(Preferences.HiddenGuests))
+        {
+            points.Clear();
+            previousGuests = Preferences.Guests;
+            previousHiddenGuests = new(Preferences.HiddenGuests);
+        }
         if (populationChanged || Disk && wasArchived != Archive.Active ||
             !ReferenceEquals(appliedScope, SharedScope))
         {
@@ -163,9 +170,16 @@
         }
         if (selected != null && !nodes.ContainsKey(selected)) selected = null;
         if (Archive.Active || frames.Length == 0) return;
-        var latest = frames.Max(frame => Disk ? frame.DiskPaths.End : frame.CpuEnd);
-        var seconds = frames.Max(frame => Disk ? frame.DiskPaths.Seconds : frame.Cpu.Seconds);
-        foreach (var node in nodes.Values) TrackPoint(node, latest, seconds);
+        var timingByHost = frames.ToDictionary(frame => frame.Host,
+            frame => (At: Disk ? frame.DiskPaths.End : frame.CpuEnd,
+                Seconds: Disk && frame.DiskPaths.Seconds > 0 ? frame.DiskPaths.Seconds : frame.Cpu.Seconds),
+            StringComparer.OrdinalIgnoreCase);
+        var combinedTiming = (At: timingByHost.Values.Max(sample => sample.At), Seconds: timingByHost.Values.Max(sample => sample.Seconds));
+        foreach (var node in nodes.Values)
+        {
+            var timing = node.Host != null ? timingByHost.GetValueOrDefault(node.Host, combinedTiming) : combinedTiming;
+            TrackPoint(node, timing.At, node.MeasuredSeconds ?? timing.Seconds);
+        }
         foreach (var key in points.Keys.Where(key => !nodes.ContainsKey(key)).ToArray())
             points.Remove(key);
     }

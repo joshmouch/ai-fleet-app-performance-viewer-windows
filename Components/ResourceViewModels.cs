@@ -2,7 +2,6 @@ using System.Globalization;
 
 namespace PerformanceViewer.Components;
 
-public sealed record ResourcePoint(DateTimeOffset At, ResourceReading Reading, double Seconds);
 public sealed record ResourceCardEntry(ResourceNode Node, ResourceReading Reading);
 public sealed record ResourceDetailMetric(string Key, string Label, string Format, string Suffix = "", string? Hint = null,
     bool Sortable = true, Func<ResourceDetailRow, object?>? Denominator = null, string? BandBasis = null,
