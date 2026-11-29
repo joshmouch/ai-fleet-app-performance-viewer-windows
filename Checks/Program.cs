@@ -210,6 +210,9 @@ Check(kernelRows[0] is { Machine: "guest-one", Key.Process: "Virtual disk · dis
     "kernel attribution exposes workload and path without inventing an owning process or changing any I/O totals");
 Check(ResourceDiskScope.AttributeKernelIo(kernelTrace, attributeKernel: false).SequenceEqual(kernelTrace),
     "turning off Windows System attribution retains the original process IDs, paths and totals");
+var otherSystem = new DiskIoRow(new(4, "other-process", "/var/db/state"), "another-host", raw[unknown]);
+Check(ResourceDiskScope.AttributeKernelIo([otherSystem]).Single() == otherSystem,
+    "Windows attribution preserves another operating system's process with PID 4");
 var kernelScope = ResourceTree.Build(true, [layered], (_, _) => true, includeAllDisks: true);
 var unmountedIo = measuredWindow with
 {

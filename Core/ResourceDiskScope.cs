@@ -3,6 +3,7 @@
 public static class ResourceDiskScope
 {
     private static readonly StringComparer PathComparer = StringComparer.OrdinalIgnoreCase;
+    private static bool IsWindowsSystem(FileIoKey file) => file.Pid == 4 && PathComparer.Equals(file.Process, "System");
 
     public static DiskIoRow[] Rows(PerformanceWindow frame, ResourceNode node, Func<string, bool> includesGuest, bool includeAll,
         bool attributeKernel = true)
@@ -36,7 +37,7 @@ public static class ResourceDiskScope
         return rows.Select(row =>
         {
             var file = row.Key;
-            if (row.Guest.HasValue || file.Pid != 4) return row;
+            if (row.Guest.HasValue || !IsWindowsSystem(file)) return row;
 
             string machine = row.Machine;
             string workload;
@@ -121,7 +122,7 @@ public static class ResourceDiskScope
             return frame.DiskPaths.Files;
         return samples.Files.Where(row => (disk.HasValue ? row.Number == disk : visible == null || visible.Contains(row.Number)) &&
             (backing == null || backing.Contains(row.File.Path)))
-            .Select(row => new MeasuredFile(row.File.Pid == 4 && row.File.Path.Length == 0 &&
+            .Select(row => new MeasuredFile(IsWindowsSystem(row.File) && row.File.Path.Length == 0 &&
                 devices?.Contains(row.Number) == true
                 ? row.File with { Pid = -1, Process = $"Disk {row.Number} · device I/O" }
                 : row.File, row.Totals));
