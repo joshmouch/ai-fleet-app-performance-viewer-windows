@@ -22,14 +22,19 @@ td.num, th.num { font-variant-numeric: tabular-nums; text-align: right; white-sp
 p { margin: .75rem 0; }
 
 .viewer { display: flex; flex-direction: column; gap: .2rem; max-width: none; height: 100dvh; padding: .24rem; line-height: 1.28; }
-.viewer-sections { flex: 1; min-height: 0; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); gap: .24rem; }
-.viewer-combined { grid-template-rows: repeat(2, minmax(15rem, 1fr)); overflow: auto; }
+.viewer-sections { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(var(--pane-columns, 1), minmax(0, 1fr));
+    grid-auto-rows: minmax(15rem, 1fr); gap: .24rem; overflow: auto; }
+.viewer-sections:has(> .validation-switches) { grid-template-rows: auto; }
+.viewer-sections > .validation-switches { grid-area: 1 / 1 / 2 / -1; }
 .resource-section { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-.viewer-combined > .resource-section { overflow: auto; }
+.viewer-sections > .resource-section { overflow: auto; }
 .resource-section-label { font-size: .8rem; font-weight: 700; background: color-mix(in srgb, CanvasText 10%, Canvas);
     border-radius: .2rem; padding: 0 .28rem; }
-@media (min-width: 105rem) {
-    .viewer-combined { grid-template: minmax(0, 1fr) / repeat(2, minmax(0, 1fr)); }
+@media (min-width: 57rem) {
+    .viewer-sections:has(> .resource-section ~ .resource-section) { --pane-columns: 2; }
+}
+@media (min-width: 88rem) {
+    .viewer-sections:has(> .resource-section ~ .resource-section ~ .resource-section) { --pane-columns: 3; }
 }
 .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden;
     clip-path: inset(50%); white-space: nowrap; border: 0; }
@@ -42,7 +47,6 @@ p { margin: .75rem 0; }
 .view-settings { display: flex; flex-wrap: wrap; gap: .3rem; max-block-size: 54dvh; overflow: auto;
     padding: .25rem 0; border-block-end: 1px solid color-mix(in srgb, CanvasText 25%, Canvas); }
 .view-settings[hidden] { display: none; }
-.viewer-sections[hidden] { display: none; }
 .view-settings > section { min-inline-size: 0; padding: .22rem .4rem .3rem; border-radius: .25rem;
     border: 1px solid color-mix(in srgb, CanvasText 22%, Canvas); }
 .view-settings > :is(.disk-settings, .metric-history) { flex: 1 1 100%; }

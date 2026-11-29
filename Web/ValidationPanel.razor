@@ -6,151 +6,143 @@
 @inject IJSRuntime Browser
 @implements IDisposable
 
-<section class="resource-section validation-view" aria-label="Metric validation">
-    <div class="resource-card resource-overview">
-        <div class="resource-children validation-providers">
-            @foreach (var provider in Providers.List())
-            {
-                var enabled = !disabled.Contains(provider.Id);
-                bool selected = active == provider.Id;
-                reports.TryGetValue(provider.Id, out var report);
-                <article class="resource-card validation-provider" data-selected="@(selected ? "true" : "false")" @key="provider.Id">
-                    <div class="resource-card-face">
-                        <div class="resource-card-summary">
-                            <div class="resource-card-heading">
-                                <button type="button" class="resource-name" aria-pressed="@(selected ? "true" : "false")"
-                                    title="@provider.Description" @onclick="() => Select(provider.Id)">@provider.Name</button>
-                                <input type="checkbox" aria-label="@($"Enable {provider.Name}")" title="@($"Enable {provider.Name}")"
-                                    checked="@enabled" disabled="@(!ready)"
-                                    @onchange="eventArgs => SetEnabled(provider.Id, (bool)eventArgs.Value!)" />
-                            </div>
-                            <div class="validation-result" data-status="@Tone(provider.Id, report)" role="status" title="@(enabled ? report?.Detail : null)">
-                                @Status(provider.Id, report)
-                                @if (enabled && !running.ContainsKey(provider.Id) && report?.Results.Length > 0)
-                                {
-                                    <span class="quiet">@report.Results.Length rows</span>
-                                }
-                            </div>
-                        </div>
-                    </div>
-                </article>
-            }
-        </div>
-        @if (active is { } id && Providers.List().FirstOrDefault(provider => provider.Id == id) is { } current)
-        {
-            reports.TryGetValue(id, out var result);
-            var enabled = !disabled.Contains(id);
-            var checking = enabled && running.ContainsKey(id);
-            <ResourceDock Resizable="@(enabled && result?.Results.Length > 0)">
-                <section class="resource-details validation-details" aria-label="@current.Name">
+<div class="switch validation-switches" role="group" aria-label="Validation providers">
+    @foreach (var provider in providers)
+    {
+        bool selected = runs.ContainsKey(provider.Id);
+        <button type="button" aria-pressed="@(selected ? "true" : "false")" disabled="@(!ready)"
+            title="@provider.Description" @onclick="() => Toggle(provider)" @key="provider.Id">@provider.Name</button>
+    }
+</div>
+
+@foreach (var provider in providers.Where(provider => runs.ContainsKey(provider.Id)))
+{
+    var id = provider.Id;
+    reports.TryGetValue(id, out var result);
+    var busy = checking.Contains(id);
+    <section class="resource-section validation-pane" aria-label="@provider.Name" @key="id">
+        <div class="resource-card resource-overview">
+            <ResourceDock>
+                <section class="resource-details validation-details" aria-label="@($"{provider.Name} comparison")">
                     <div class="resource-details-tabs">
-                        <h2 class="resource-name">@current.Name</h2>
+                        <h2 class="resource-name">@provider.Name</h2>
                         <div class="resource-detail-facts quiet">
-                            @if (enabled && result?.Host is { } host) { <span>@host</span> }
-                            @if (enabled && result?.CheckedAt is { } at)
+                            @if (!busy && result?.Results.Length > 0)
+                            {
+                                <span role="status" data-verdict="@result.Verdict">@Verdict(result.Verdict)</span>
+                            }
+                            @if (result?.Host is { } host) { <span>@host</span> }
+                            @if (result?.CheckedAt is { } at)
                             {
                                 <time datetime="@at.ToString("O")" title="@at.ToLocalTime().ToString("g")">
-                                    Checked @at.ToLocalTime().ToString("T")
+                                    @at.ToLocalTime().ToString("T")
                                 </time>
                             }
                         </div>
-                        <button type="button" class="resource-icon close-details" aria-label="Close details pane"
-                            title="Close details pane" @onclick="() => active = null">×</button>
+                        <button type="button" class="resource-icon close-details" aria-label="@($"Close {provider.Name}")"
+                            title="@($"Close {provider.Name}")" @onclick="() => Toggle(provider)">×</button>
                     </div>
-                    @if (!enabled || result == null || result.Results.Length == 0)
+                    @if (result == null || result.Results.Length == 0)
                     {
-                        <MeasurementNotice Title="@Status(id, result)" Detail="@(enabled
-                            ? checking ? RunningDetail(current) : result?.Detail ?? current.Description
-                            : "Use the checkbox on this card to run the provider.")" Loading="checking" />
+                        <MeasurementNotice Title="@Status(id, result)"
+                            Detail="@(busy ? RunningDetail(provider) : result?.Detail ?? provider.Description)" Loading="busy" />
                     }
                     else
                     {
-                        @if (checking)
+                        @if (busy)
                         {
-                            <MeasurementNotice Title="Refreshing" Detail="@RunningDetail(current)" Loading="true" />
+                            <MeasurementNotice Title="Refreshing" Detail="@RunningDetail(provider)" Loading="true" />
                         }
                         @if (result.Detail is { Length: > 0 } detail)
                         {
                             <div class="details-notice">@detail</div>
                         }
-                        <ResourceRankings Data="@Rankings(result)" Label="@($"{current.Name} results")" SortChanged="Sort" />
+                        <ResourceRankings Data="@Rankings(result, sorts.GetValueOrDefault(id))" Label="@($"{provider.Name} results")"
+                            SortChanged="key => sorts[id] = key" />
                     }
                 </section>
             </ResourceDock>
-        }
-    </div>
-</section>
+        </div>
+    </section>
+}
 
 @code {
-    private const string Key = "ai-fleet-performance-viewer.validation.disabled";
-    private HashSet<string> disabled = [];
+    private const string Key = "ai-fleet-performance-viewer.validation.selected";
+    private MetricProviderInfo[] providers = [];
     private readonly Dictionary<string, MetricReport> reports = [];
-    private readonly Dictionary<string, DateTimeOffset> checkedAt = [];
-    private readonly Dictionary<string, CancellationTokenSource> running = [];
+    private readonly Dictionary<string, string> sorts = [];
+    private readonly Dictionary<string, CancellationTokenSource> runs = [];
+    private readonly HashSet<string> checking = [];
     private readonly CancellationTokenSource lifetime = new();
     private bool ready, disposed;
+
+    protected override void OnInitialized() => providers = Providers.List();
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
         if (!firstRender) return;
+        HashSet<string> selected = [];
         try
         {
             var value = await Browser.InvokeAsync<string?>("localStorage.getItem", Key);
-            if (value != null)
-                disabled = System.Text.Json.JsonSerializer.Deserialize<HashSet<string>>(value) ?? [];
+            if (value != null) selected = System.Text.Json.JsonSerializer.Deserialize<HashSet<string>>(value) ?? [];
         }
         catch (Exception error) when (error is JSException or System.Text.Json.JsonException) { }
         if (disposed) return;
+        foreach (var provider in providers.Where(provider => selected.Contains(provider.Id))) Start(provider);
         ready = true;
-        var providers = Providers.List();
-        _ = Check(providers.Where(provider => provider.LiveWindows).ToArray(), lifetime.Token);
-        _ = Check(providers.Where(provider => !provider.LiveWindows).ToArray(), lifetime.Token);
         StateHasChanged();
     }
 
-    private async Task SetEnabled(string id, bool on)
+    private async Task Toggle(MetricProviderInfo provider)
     {
-        if (on) disabled.Remove(id);
-        else
+        if (runs.Remove(provider.Id, out var current))
         {
-            disabled.Add(id);
-            if (running.TryGetValue(id, out var current)) current.Cancel();
+            checking.Remove(provider.Id);
+            current.Cancel();
         }
-        try { await Browser.InvokeVoidAsync("localStorage.setItem", Key, System.Text.Json.JsonSerializer.Serialize(disabled)); }
+        else Start(provider);
+        try { await Browser.InvokeVoidAsync("localStorage.setItem", Key, System.Text.Json.JsonSerializer.Serialize(runs.Keys)); }
         catch (JSException) { }
     }
 
-    private async Task Check(MetricProviderInfo[] providers, CancellationToken stop)
+    private void Start(MetricProviderInfo provider)
     {
-        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
-        try
+        var current = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        runs.Add(provider.Id, current);
+        _ = Check(provider, current);
+    }
+
+    private async Task Check(MetricProviderInfo provider, CancellationTokenSource current)
+    {
+        using (current)
         {
-            do
+            await Task.Yield();
+            var id = provider.Id;
+            try
             {
-                foreach (var provider in providers)
+                while (!current.IsCancellationRequested)
                 {
-                    stop.ThrowIfCancellationRequested();
-                    var id = provider.Id;
-                    if (disabled.Contains(id) || checkedAt.TryGetValue(id, out var at) &&
-                        DateTimeOffset.UtcNow - at < TimeSpan.FromSeconds(provider.RefreshSeconds)) continue;
-                    using var current = CancellationTokenSource.CreateLinkedTokenSource(stop);
-                    running[id] = current;
+                    checking.Add(id);
                     StateHasChanged();
                     try
                     {
-                        reports[id] = await Providers.RunAsync(id, current.Token);
-                        checkedAt[id] = DateTimeOffset.UtcNow;
+                        var report = await Providers.RunAsync(id, current.Token);
+                        if (!current.IsCancellationRequested) reports[id] = report;
                     }
-                    catch (OperationCanceledException) when (current.IsCancellationRequested) { }
                     finally
                     {
-                        running.Remove(id);
-                        if (!disposed) StateHasChanged();
+                        if (!disposed && runs.GetValueOrDefault(id) == current)
+                        {
+                            checking.Remove(id);
+                            StateHasChanged();
+                        }
                     }
+                    await Task.Delay(TimeSpan.FromSeconds(provider.RefreshSeconds), current.Token);
                 }
-            } while (await timer.WaitForNextTickAsync(stop));
+            }
+            catch (OperationCanceledException) when (current.IsCancellationRequested) { }
         }
-        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
     }
 
     public void Dispose()
@@ -160,19 +152,7 @@
         lifetime.Dispose();
     }
 
-    private string? active = "windows-process-timing";
-    private string? sortedBy;
-
-    private void Select(string id)
-    {
-        active = active == id ? null : id;
-        sortedBy = null;
-    }
-
-    private void Sort(string key) => sortedBy = key;
-
-    private string Status(string id, MetricReport? report) => disabled.Contains(id) ? "Disabled" :
-        running.ContainsKey(id) ? "Checking…" : report == null ? "Queued" : report.Issue switch
+    private string Status(string id, MetricReport? report) => checking.Contains(id) ? "Checking…" : report == null ? "Queued" : report.Issue switch
         {
             MetricIssue.OpenDesktopView => "Open desktop view",
             MetricIssue.DesktopTableUnavailable => "CPU table unavailable",
@@ -182,14 +162,6 @@
             MetricIssue.CollectionFailed => "Collection failed",
             MetricIssue.PermissionRequired => "Permission required",
             _ => Verdict(report.Verdict)
-        };
-
-    private string? Tone(string id, MetricReport? report) => disabled.Contains(id) || running.ContainsKey(id) ? null :
-        report?.Verdict switch
-        {
-            MetricVerdict.Pass => "pass",
-            MetricVerdict.Missing or MetricVerdict.Mismatch => "failed",
-            _ => null
         };
 
     private static string RunningDetail(MetricProviderInfo provider) => provider.LiveWindows
@@ -203,7 +175,7 @@
         new("viewer", "Viewer", "N2", Hint: "Viewer measurement for the same interval and basis.")
     ];
 
-    private ResourceDetailTable Rankings(MetricReport report)
+    private static ResourceDetailTable Rankings(MetricReport report, string? sortedBy)
     {
         IEnumerable<MetricResult> rows = sortedBy switch
         {

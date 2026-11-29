@@ -8,6 +8,7 @@ public sealed class ViewerPreferences
 {
     public bool ShowCpu { get; set; } = true;
     public bool ShowDisk { get; set; }
+    public bool ShowValidation { get; set; }
     public bool ShowLogicalProcessors { get; set; }
     public DiskCardLayout DiskLayout { get; set; } = new();
     public string Host { get; set; } = "";

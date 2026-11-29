@@ -15,20 +15,20 @@
         <div class="viewer-controls">
             <div class="toolbar quick-settings">
                 <div class="switch" role="group" aria-label="Show resources">
-                    <button type="button" aria-pressed="@Pressed(!validationOpen && preferences.ShowCpu)" @onclick="SelectCpu">CPU</button>
-                    <button type="button" aria-pressed="@Pressed(!validationOpen && preferences.ShowDisk)" @onclick="SelectDisk">Disk</button>
+                    <button type="button" aria-pressed="@Pressed(preferences.ShowCpu)" @onclick="ToggleCpu">CPU</button>
+                    <button type="button" aria-pressed="@Pressed(preferences.ShowDisk)" @onclick="ToggleDisk">Disk</button>
                     @if (Validation != null)
                     {
-                        <button type="button" aria-pressed="@Pressed(validationOpen)" @onclick="() => validationOpen = !validationOpen">Validation</button>
+                        <button type="button" aria-pressed="@Pressed(ValidationVisible)" @onclick="ToggleValidation">Validation</button>
                     }
                 </div>
-                <button type="button" hidden="@validationOpen" aria-expanded="@Pressed(settings)" aria-controls="view-settings"
+                <button type="button" aria-expanded="@Pressed(settings)" aria-controls="view-settings"
                     @onclick="ToggleSettings">View settings @(settings ? "▴" : "▾")</button>
-                <input type="search" hidden="@validationOpen" aria-label="Filter resources, processes and paths" placeholder="Filter resources, processes, paths"
+                <input type="search" aria-label="Filter resources, processes and paths" placeholder="Filter resources, processes, paths"
                     @bind="filter" @bind:event="oninput" />
                 @if (ToolbarStatus is { } status) { <span class="collection-status">@status</span> }
             </div>
-            <div class="view-settings" id="view-settings" hidden="@(!settings || validationOpen)">
+            <div class="view-settings" id="view-settings" hidden="@(!settings)">
                 @if (settingsOpened)
                 {
                     var hosts = HostNames.ToArray();
@@ -165,19 +165,16 @@
             </div>
             @if (preferenceError != null) { <p class="preference-error" role="status">@preferenceError</p> }
         </div>
-        @if (validationOpen)
-        {
-            @Validation
-        }
-        @if (!validationOpen && !preferences.ShowCpu && !preferences.ShowDisk)
+        @if (!ValidationVisible && !preferences.ShowCpu && !preferences.ShowDisk)
         {
             <MeasurementNotice Title="Turn on CPU or Disk to view activity" />
         }
-        <div hidden="@validationOpen" class="viewer-sections @(Combined ? "viewer-combined" : "")">
-            <ResourceSection Sources="Sources" Preferences="preferences" Visible="@(!validationOpen && preferences.ShowCpu)" Combined="Combined" Filter="@filter"
+        <div class="viewer-sections">
+            <ResourceSection Sources="Sources" Preferences="preferences" Visible="@preferences.ShowCpu" Combined="Combined" Filter="@filter"
                 SavePreferences="Save" SharedScope="sharedScope" SharedScopeChanged="ChangeScope" />
-            <ResourceSection Sources="Sources" Preferences="preferences" Visible="@(!validationOpen && preferences.ShowDisk)" Combined="Combined" Filter="@filter"
+            <ResourceSection Sources="Sources" Preferences="preferences" Visible="@preferences.ShowDisk" Combined="Combined" Filter="@filter"
                 Disk="true" Archive="archive" SavePreferences="Save" SharedScope="sharedScope" SharedScopeChanged="ChangeScope" />
+            @if (ValidationVisible) { @Validation }
         </div>
     }
 </main>
@@ -185,19 +182,6 @@
 @code {
     [Parameter] public SourceWindow[] Sources { get; set; } = [];
     [Parameter] public RenderFragment? Validation { get; set; }
-    private bool validationOpen;
-    private Task SelectCpu()
-    {
-        if (!validationOpen || !preferences.ShowCpu) { validationOpen = false; return ToggleCpu(); }
-        validationOpen = false;
-        return Task.CompletedTask;
-    }
-    private Task SelectDisk()
-    {
-        if (!validationOpen || !preferences.ShowDisk) { validationOpen = false; return ToggleDisk(); }
-        validationOpen = false;
-        return Task.CompletedTask;
-    }
     private const string PreferenceKey = "ai-fleet-performance-viewer.preferences.v1";
     private ViewerPreferences preferences = new();
     private bool ready, settings, settingsOpened, timelines;
@@ -205,7 +189,9 @@
     private string filter = "";
     private ResourceScope sharedScope = new();
     private HistorySelection archive = new(false, null);
-    private bool Combined => preferences.ShowCpu && preferences.ShowDisk;
+    private bool ValidationVisible => Validation != null && preferences.ShowValidation;
+    private bool Combined => preferences.ShowCpu && preferences.ShowDisk ||
+        ValidationVisible && (preferences.ShowCpu || preferences.ShowDisk);
     private bool ByVolumes => preferences.DiskLayout.Hierarchy == DiskHierarchy.Volumes;
     private string DiskLayoutPreview => preferences.DiskLayout switch
     {
@@ -253,6 +239,7 @@
 
     private Task ToggleCpu() { preferences.ShowCpu = !preferences.ShowCpu; return Save(); }
     private Task ToggleDisk() { preferences.ShowDisk = !preferences.ShowDisk; return Save(); }
+    private Task ToggleValidation() { preferences.ShowValidation = !preferences.ShowValidation; return Save(); }
     private void ChangeScope(ResourceScope scope) => sharedScope = scope;
     private Task ChangeHost() { sharedScope = new(); return Save(); }
     private void ToggleSettings() { settings = !settings; settingsOpened = true; }

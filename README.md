@@ -68,7 +68,9 @@ dotnet Checks/bin/Release/net10.0/PerformanceViewer.Checks.dll --disk-conformanc
 
 ### Metric provider validation
 
-Open **Validation** in the shared web or native shell viewer. All provider cards start enabled and run automatically while the tab is open. Select a card to read its status and comparisons in the same sortable details pane used for CPU and Disk. Use each card's checkbox to opt out. The viewer remembers disabled providers, and closing the tab cancels its checks. CPU timing typically finishes within 45 seconds of a first sample. The disk trace takes three matched windows and is collected at most once every 15 minutes while the tab stays open. The JSON API and command-line acceptance check use the same providers and reuse recent reports.
+Toggle **Validation** alongside CPU or Disk. Each provider toggle opens a comparison pane and starts its check. The viewer remembers the selected panes. Closing a pane or turning off Validation cancels its checks. CPU timing typically finishes within 45 seconds of a first sample. The disk trace takes three matched windows and refreshes at most once every 15 minutes while its pane is open. The JSON API and command-line acceptance check use the same providers and reuse recent reports.
+
+On Windows, the Source and Package shells each remember their last window position, size, and maximized state.
 
 The Windows collector reads cumulative process times throughout each window and retains exit times for processes it sees. A process that starts and exits between successive reads can escape observation. CPU details show each measured PID and its observed Windows parent name and PID when available. The filter also matches the parent, so a search for `conflux` can surface work in its Node, Codex or PowerShell children. Windows parent IDs are checked against process creation times before attribution.
 
