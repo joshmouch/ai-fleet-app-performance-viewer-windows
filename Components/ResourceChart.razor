@@ -212,6 +212,7 @@
         ResourceKind.Disk or ResourceKind.System or ResourceKind.Host
             when Disk && Controls && !Stored && metric.Unit != "%" => $"Device {metric.Label.ToLowerInvariant()}",
         ResourceKind.CpuGroup when Node.MeasuredAt.HasValue => "Host CPU",
+        ResourceKind.ProcessTrees or ResourceKind.ProcessTree => "Host CPU",
         _ => metric.Label
     };
     private Metric[] Current = [], Plotted = [];

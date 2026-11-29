@@ -1,0 +1,235 @@
+@using PerformanceViewer.Components
+@using Microsoft.AspNetCore.Components.Web
+@using Microsoft.JSInterop
+@using PerformanceViewer.Validation
+@inject ValidationProviders Providers
+@inject IJSRuntime Browser
+@implements IDisposable
+
+<section class="resource-section validation-view" aria-label="Metric validation">
+    <div class="resource-card resource-overview">
+        <div class="resource-children validation-providers">
+            @foreach (var provider in Providers.List())
+            {
+                var enabled = !disabled.Contains(provider.Id);
+                bool selected = active == provider.Id;
+                reports.TryGetValue(provider.Id, out var report);
+                <article class="resource-card validation-provider" data-selected="@(selected ? "true" : "false")" @key="provider.Id">
+                    <div class="resource-card-face">
+                        <div class="resource-card-summary">
+                            <div class="resource-card-heading">
+                                <button type="button" class="resource-name" aria-pressed="@(selected ? "true" : "false")"
+                                    title="@provider.Description" @onclick="() => Select(provider.Id)">@provider.Name</button>
+                                <input type="checkbox" aria-label="@($"Enable {provider.Name}")" title="@($"Enable {provider.Name}")"
+                                    checked="@enabled" disabled="@(!ready)"
+                                    @onchange="eventArgs => SetEnabled(provider.Id, (bool)eventArgs.Value!)" />
+                            </div>
+                            <div class="validation-result" data-status="@Tone(provider.Id, report)" role="status" title="@(enabled ? report?.Detail : null)">
+                                @Status(provider.Id, report)
+                                @if (enabled && !running.ContainsKey(provider.Id) && report?.Results.Length > 0)
+                                {
+                                    <span class="quiet">@report.Results.Length rows</span>
+                                }
+                            </div>
+                        </div>
+                    </div>
+                </article>
+            }
+        </div>
+        @if (active is { } id && Providers.List().FirstOrDefault(provider => provider.Id == id) is { } current)
+        {
+            reports.TryGetValue(id, out var result);
+            var enabled = !disabled.Contains(id);
+            var checking = enabled && running.ContainsKey(id);
+            <ResourceDock Resizable="@(enabled && result?.Results.Length > 0)">
+                <section class="resource-details validation-details" aria-label="@current.Name">
+                    <div class="resource-details-tabs">
+                        <h2 class="resource-name">@current.Name</h2>
+                        <div class="resource-detail-facts quiet">
+                            @if (enabled && result?.Host is { } host) { <span>@host</span> }
+                            @if (enabled && result?.CheckedAt is { } at)
+                            {
+                                <time datetime="@at.ToString("O")" title="@at.ToLocalTime().ToString("g")">
+                                    Checked @at.ToLocalTime().ToString("T")
+                                </time>
+                            }
+                        </div>
+                        <button type="button" class="resource-icon close-details" aria-label="Close details pane"
+                            title="Close details pane" @onclick="() => active = null">×</button>
+                    </div>
+                    @if (!enabled || result == null || result.Results.Length == 0)
+                    {
+                        <MeasurementNotice Title="@Status(id, result)" Detail="@(enabled
+                            ? checking ? RunningDetail(current) : result?.Detail ?? current.Description
+                            : "Use the checkbox on this card to run the provider.")" Loading="checking" />
+                    }
+                    else
+                    {
+                        @if (checking)
+                        {
+                            <MeasurementNotice Title="Refreshing" Detail="@RunningDetail(current)" Loading="true" />
+                        }
+                        @if (result.Detail is { Length: > 0 } detail)
+                        {
+                            <div class="details-notice">@detail</div>
+                        }
+                        <ResourceRankings Data="@Rankings(result)" Label="@($"{current.Name} results")" SortChanged="Sort" />
+                    }
+                </section>
+            </ResourceDock>
+        }
+    </div>
+</section>
+
+@code {
+    private const string Key = "ai-fleet-performance-viewer.validation.disabled";
+    private HashSet<string> disabled = [];
+    private readonly Dictionary<string, MetricReport> reports = [];
+    private readonly Dictionary<string, DateTimeOffset> checkedAt = [];
+    private readonly Dictionary<string, CancellationTokenSource> running = [];
+    private readonly CancellationTokenSource lifetime = new();
+    private bool ready, disposed;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender) return;
+        try
+        {
+            var value = await Browser.InvokeAsync<string?>("localStorage.getItem", Key);
+            if (value != null)
+                disabled = System.Text.Json.JsonSerializer.Deserialize<HashSet<string>>(value) ?? [];
+        }
+        catch (Exception error) when (error is JSException or System.Text.Json.JsonException) { }
+        if (disposed) return;
+        ready = true;
+        var providers = Providers.List();
+        _ = Check(providers.Where(provider => provider.LiveWindows).ToArray(), lifetime.Token);
+        _ = Check(providers.Where(provider => !provider.LiveWindows).ToArray(), lifetime.Token);
+        StateHasChanged();
+    }
+
+    private async Task SetEnabled(string id, bool on)
+    {
+        if (on) disabled.Remove(id);
+        else
+        {
+            disabled.Add(id);
+            if (running.TryGetValue(id, out var current)) current.Cancel();
+        }
+        try { await Browser.InvokeVoidAsync("localStorage.setItem", Key, System.Text.Json.JsonSerializer.Serialize(disabled)); }
+        catch (JSException) { }
+    }
+
+    private async Task Check(MetricProviderInfo[] providers, CancellationToken stop)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+        try
+        {
+            do
+            {
+                foreach (var provider in providers)
+                {
+                    stop.ThrowIfCancellationRequested();
+                    var id = provider.Id;
+                    if (disabled.Contains(id) || checkedAt.TryGetValue(id, out var at) &&
+                        DateTimeOffset.UtcNow - at < TimeSpan.FromSeconds(provider.RefreshSeconds)) continue;
+                    using var current = CancellationTokenSource.CreateLinkedTokenSource(stop);
+                    running[id] = current;
+                    StateHasChanged();
+                    try
+                    {
+                        reports[id] = await Providers.RunAsync(id, current.Token);
+                        checkedAt[id] = DateTimeOffset.UtcNow;
+                    }
+                    catch (OperationCanceledException) when (current.IsCancellationRequested) { }
+                    finally
+                    {
+                        running.Remove(id);
+                        if (!disposed) StateHasChanged();
+                    }
+                }
+            } while (await timer.WaitForNextTickAsync(stop));
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+    }
+
+    public void Dispose()
+    {
+        disposed = true;
+        lifetime.Cancel();
+        lifetime.Dispose();
+    }
+
+    private string? active = "windows-process-timing";
+    private string? sortedBy;
+
+    private void Select(string id)
+    {
+        active = active == id ? null : id;
+        sortedBy = null;
+    }
+
+    private void Sort(string key) => sortedBy = key;
+
+    private string Status(string id, MetricReport? report) => disabled.Contains(id) ? "Disabled" :
+        running.ContainsKey(id) ? "Checking…" : report == null ? "Queued" : report.Issue switch
+        {
+            MetricIssue.OpenDesktopView => "Open desktop view",
+            MetricIssue.DesktopTableUnavailable => "CPU table unavailable",
+            MetricIssue.NotConfigured => "Setup required",
+            MetricIssue.TimedOut => "Timed out",
+            MetricIssue.NoSamples => "No sample",
+            MetricIssue.CollectionFailed => "Collection failed",
+            MetricIssue.PermissionRequired => "Permission required",
+            _ => Verdict(report.Verdict)
+        };
+
+    private string? Tone(string id, MetricReport? report) => disabled.Contains(id) || running.ContainsKey(id) ? null :
+        report?.Verdict switch
+        {
+            MetricVerdict.Pass => "pass",
+            MetricVerdict.Missing or MetricVerdict.Mismatch => "failed",
+            _ => null
+        };
+
+    private static string RunningDetail(MetricProviderInfo provider) => provider.LiveWindows
+        ? provider.DeadlineSeconds > 120 ? "Collecting three disk windows. Allow up to 4½ minutes."
+            : "Comparing CPU samples. Allow up to 65 seconds."
+        : "Reading the reference source.";
+
+    private static readonly ResourceDetailMetric[] ComparisonColumns =
+    [
+        new("reference", "Reference", "N2", Hint: "Independent measurement. CPU timing may provide a range or lower bound."),
+        new("viewer", "Viewer", "N2", Hint: "Viewer measurement for the same interval and basis.")
+    ];
+
+    private ResourceDetailTable Rankings(MetricReport report)
+    {
+        IEnumerable<MetricResult> rows = sortedBy switch
+        {
+            "reference" => report.Results.OrderByDescending(row => row.Reference),
+            "viewer" => report.Results.OrderByDescending(row => row.Viewer),
+            _ => report.Results.OrderBy(row => row.Verdict == MetricVerdict.Pass)
+        };
+        return new(ComparisonColumns, rows.Select(row => new ResourceDetailRow(
+            [row.Subject, Interval(row), Verdict(row.Verdict)], [row.Reference, row.Viewer],
+            DisplayValues: [ReferenceValue(row), row.Viewer is { } value ? Value(row, value) : null],
+            Hint: $"{row.Unit} · {row.End.ToLocalTime():g}"))
+            .ToArray(), SortedBy: sortedBy, TextColumns: ["Measurement", "Interval", "Result"]);
+    }
+
+    private static string Verdict(MetricVerdict verdict) => verdict switch
+    {
+        MetricVerdict.Unmatched => "Not comparable",
+        MetricVerdict.Missing => "Missing measurement",
+        _ => verdict.ToString()
+    };
+    private static string Value(MetricResult row, double value) => row.Unit.StartsWith('%') ? $"{value:N2}%" :
+        row.Unit.StartsWith("bytes", StringComparison.Ordinal) ? $"{value:N0} B" : value.ToString("N2");
+    private static string ReferenceValue(MetricResult row) => row.ReferenceUpper is { } upper
+        ? $"{Value(row, row.Reference)}–{Value(row, upper)}"
+        : row.ReferenceIsLowerBound ? $"≥{Value(row, row.Reference)}" : Value(row, row.Reference);
+    private static string Interval(MetricResult row) => row.Start is { } start
+        ? $"{start.ToLocalTime():HH:mm:ss.fff}–{row.End.ToLocalTime():HH:mm:ss.fff}"
+        : row.End.ToLocalTime().ToString("HH:mm:ss.fff");
+}

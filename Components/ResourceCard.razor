@@ -23,6 +23,10 @@
                 {
                     <span class="overview-context" title="@OverviewContextHint">@context</span>
                 }
+                @if (Node.Kind == ResourceKind.ProcessTree && Node.Type is string pidLabel)
+                {
+                    <span class="resource-owner">@pidLabel</span>
+                }
                 @if (Node.Kind == ResourceKind.VirtualDisk && Node.Type is string owner)
                 {
                     <span class="resource-owner" title="@($"Owned by {owner}")">@owner</span>
@@ -77,15 +81,10 @@
     }
     @if (Overview && PaneOpen)
     {
-        <div class="resource-dock" @onclick:stopPropagation="true">
-            @if (Children.Length > 0)
-            {
-                <button type="button" class="resource-splitter" data-resource-splitter
-                    aria-label="Resize the details pane with the pointer or arrow keys"></button>
-            }
+        <ResourceDock Resizable="@(Children.Length > 0)">
             <ResourceDetails Node="Node" Read="ReadDetails" Disk="Disk" BandPercent="BandPercent" Close="CloseFromPane"
                 SortChanged="SortChanged" Values="Values" />
-        </div>
+        </ResourceDock>
     }
 </article>
 
@@ -119,7 +118,7 @@
     private bool graph, details, metrics = true;
     protected override void OnParametersSet()
     {
-        Children = VisibleChildren(Node);
+        Children = !Overview && Node.Kind is (ResourceKind.ProcessTrees or ResourceKind.ProcessTree) ? [] : VisibleChildren(Node);
         if (Selected) return;
         graph = details = false;
         metrics = true;

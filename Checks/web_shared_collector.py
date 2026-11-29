@@ -3,6 +3,7 @@
 from collections import deque
 from contextlib import ExitStack
 from http.client import HTTPConnection
+import json
 import os
 from pathlib import Path
 import socket
@@ -51,6 +52,33 @@ def stop_process(process):
         process.wait(timeout=5)
 
 
+def check_validation_api(port):
+    connection = HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        connection.request("GET", "/api/validation")
+        response = connection.getresponse()
+        assert response.status == 200
+        providers = {provider["id"] for provider in json.load(response)}
+        assert {
+            "resource-monitor-disk", "resource-monitor-cpu", "resource-monitor-average-cpu",
+            "task-manager-processes", "task-manager-details", "windows-process-timing",
+            "clickstack-host", "clickstack-processes",
+        } <= providers
+        for source in ("clickstack-host", "clickstack-processes"):
+            connection.request("POST", "/api/validation/" + source, body="")
+            response = connection.getresponse()
+            assert response.status == 200
+            report = json.load(response)
+            assert report["provider"] == source and not report["results"] and report["verdict"] == 0
+            assert report["issue"] == 2 and report["checkedAt"], report
+        connection.request("POST", "/api/validation/unknown", body="")
+        response = connection.getresponse()
+        assert response.status == 404
+        response.read()
+    finally:
+        connection.close()
+
+
 def exercise(executable):
     with tempfile.TemporaryDirectory() as directory, ExitStack() as cleanup:
         root = Path(directory)
@@ -86,6 +114,7 @@ def exercise(executable):
 
         first, first_log, first_stop = start("owner")
         wait_for_viewer(port, first, first_log)
+        check_validation_api(port)
         first_collector = int(observer.recv(32))
         second, second_log, _ = start("contender")
         assert second.wait(timeout=12) != 0, "".join(second_log.copy())

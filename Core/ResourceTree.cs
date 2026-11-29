@@ -1,6 +1,6 @@
 #nullable enable
 
-public enum ResourceKind { System, Host, CpuGroup, Processor, Disk, WindowsIo, UnattributedIo, VirtualMachine, GuestCpuDistribution, VirtualDisk, GuestDevice, Folder }
+public enum ResourceKind { System, Host, CpuGroup, Processor, Disk, WindowsIo, UnattributedIo, VirtualMachine, GuestCpuDistribution, VirtualDisk, GuestDevice, Folder, ProcessTrees, ProcessTree }
 public enum DiskHierarchy { Volumes, Environments }
 
 public sealed record DiskCardLayout(DiskHierarchy Hierarchy = DiskHierarchy.Volumes, bool BusyFolders = true,
@@ -20,7 +20,7 @@ public readonly record struct ResourceReading(double? Active = null, double? Rea
 public sealed record ResourceNode(string Id, string Name, string? Type, ResourceKind Kind, ResourceReading Reading,
     ResourceNode[] Children, string? Host = null, int? Disk = null, string? BackingPath = null,
     string? Target = null, string? Machine = null, string? Device = null, double? HostShare = null,
-    DateTimeOffset? MeasuredAt = null, string? FolderPath = null);
+    DateTimeOffset? MeasuredAt = null, string? FolderPath = null, CpuProcessIdentity? Process = null);
 
 public static class ResourceTree
 {
@@ -111,6 +111,7 @@ public static class ResourceTree
         var reading = new ResourceReading(busy, Windows: counters?.Windows, Guests: counters?.Guests,
             Hypervisor: counters?.Hypervisor);
         var children = new List<ResourceNode>();
+        if (CpuProcessTrees.Build(frame, includesGuest) is { } processes) children.Add(processes);
         if (showLogicalProcessors && counters?.Processors is { Length: > 0 } processors)
             children.Add(new(id + "/logical", "Logical processors", "Windows host", ResourceKind.CpuGroup,
                 new(busy), processors.Select(p => new ResourceNode(id + "/processor/" + p.Id,

@@ -1,6 +1,13 @@
-if (args is ["--disk-conformance", var viewer])
+using PerformanceViewer.Validation;
+
+if (args is ["--disk-conformance", var diskViewer])
 {
-    await WindowsDiskConformance.RunAsync(new Uri(viewer));
+    await MetricAcceptance.RunAsync(new Uri(diskViewer), ["resource-monitor-disk"]);
+    return;
+}
+if (args is ["--validate", var metricsViewer, .. var providers])
+{
+    await MetricAcceptance.RunAsync(new Uri(metricsViewer), providers);
     return;
 }
 
@@ -13,6 +20,39 @@ var raw = new Dictionary<FileIoKey, FileIoTotals>
     [backing] = new() { ReadBytes = 1001, WriteBytes = 2003, Reads = 7, Writes = 19 }
 };
 var time = DateTimeOffset.UtcNow;
+var cpuWindow = new PerformanceWindow(PerformanceWindow.CurrentSchema, "PC-LEGION", null, Guid.NewGuid(),
+    1, time, new CpuProcessSample(32, 5, [new(42, "conflux", 3.2)], End: time),
+    new DiskPathWindow(time, 5, -1, null, 0, 0, 0, 0, []), null);
+MetricVerdict Desktop(CpuReferenceBasis basis, double percent, int? pid, DateTimeOffset? start, string host = "PC-LEGION") =>
+    DesktopCpuReference.Compare("desktop-test", new("desktop-test", host, start, time,
+        [new("Reference CPU", basis, percent, pid)]), cpuWindow).Verdict;
+Check(Desktop(CpuReferenceBasis.ProcessTime, 10, 42, time.AddSeconds(-5)) == MetricVerdict.Pass &&
+    Desktop(CpuReferenceBasis.ProcessTime, 14, 42, time.AddSeconds(-5)) == MetricVerdict.Mismatch &&
+    Desktop(CpuReferenceBasis.ProcessTime, 33, 789, time.AddSeconds(-5)) == MetricVerdict.Missing &&
+    Desktop(CpuReferenceBasis.GroupedDisplay, 14, null, time.AddSeconds(-5)) == MetricVerdict.Unmatched,
+    "CPU acceptance detects a shifted value or omitted transient PID and distinguishes an app group");
+Check(Desktop(CpuReferenceBasis.ProcessorUtility, 10, 42, time.AddSeconds(-5)) == MetricVerdict.Unmatched &&
+    Desktop(CpuReferenceBasis.ProcessTime, 10, 42, null) == MetricVerdict.Unmatched &&
+    Desktop(CpuReferenceBasis.ProcessTime, 10, 42, time.AddSeconds(-4)) == MetricVerdict.Unmatched &&
+    Desktop(CpuReferenceBasis.ProcessTime, 10, 42, time.AddSeconds(-5), "WIN-CLUSTER-1") == MetricVerdict.Unmatched &&
+    new MetricReport("desktop-test", null, []).Verdict == MetricVerdict.Unavailable,
+    "a missing source, wrong host, unknown interval and different measure cannot pass");
+var launcher = new CpuProcessIdentity(42, "launcher", 100);
+var idleChild = new CpuProcessIdentity(43, "bridge", 200);
+var worker = new CpuProcessIdentity(44, "worker", 300);
+var reused = new CpuProcessIdentity(42, "unrelated", 400);
+var treeFrame = cpuWindow with { Cpu = cpuWindow.Cpu with
+{
+    Rows = [new(worker.Pid, worker.Process, 3.2, Started: worker.Started), new(reused.Pid, reused.Process, .32, Started: reused.Started)],
+    ProcessParents = [new(worker, idleChild), new(idleChild, launcher)]
+} };
+var processTrees = CpuProcessTrees.Build(treeFrame, (_, _) => false)!;
+var launcherCard = processTrees.Children.Single(card => card.Process == launcher);
+Check(processTrees.Children.Length == 2 && processTrees.Reading.Active == 11 &&
+    launcherCard.Reading.Active == 10 && launcherCard.Children.Single().Process == idleChild &&
+    launcherCard.Children.Single().Children.Single().Process == worker &&
+    processTrees.Children.Single(card => card.Process == reused).Reading.Active == 1,
+    "process scopes roll up a busy descendant through a quiet parent and distinguish reused PIDs");
 var wholeSecond = new DateTimeOffset(time.UtcTicks / TimeSpan.TicksPerSecond * TimeSpan.TicksPerSecond, TimeSpan.Zero);
 Check(SampleStatistics.Peak([null, double.NaN, 0]) == 0 && SampleStatistics.Peak([null, double.NaN]) == null,
     "zero is a measured peak and missing data has no peak");

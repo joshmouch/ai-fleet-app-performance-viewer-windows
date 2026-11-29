@@ -7,6 +7,9 @@ builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
 builder.Configuration["AllowedHosts"] = "localhost;127.0.0.1";
 builder.Services.AddRazorComponents().AddInteractiveServerComponents();
 builder.Services.AddSingleton<WindowSources>();
+builder.Services.AddSingleton<ValidationProviders>();
+builder.Services.AddHttpClient("validation")
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 builder.Services.AddHttpClient("file-history").ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 builder.Services.AddSingleton<PerformanceViewer.Components.IFileHistory, ClickHouseFileHistory>();
 builder.Services.AddHttpClient("metric-history").ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
@@ -23,6 +26,12 @@ var app = builder.Build();
 app.UseResponseCompression();
 app.UseAntiforgery();
 app.MapStaticAssets();
+app.MapGet("/api/validation", (ValidationProviders providers) => providers.List());
+app.MapPost("/api/validation/{provider}", async (string provider, ValidationProviders providers, CancellationToken stop) =>
+{
+    if (!providers.Contains(provider)) return Results.NotFound();
+    return Results.Json(await providers.RunAsync(provider, stop));
+});
 app.MapGet("/api/history/sources", (PerformanceViewer.Components.IFileHistory history, CancellationToken stop) => history.SourcesAsync(stop));
 app.MapGet("/api/history/window", async (string source, DateTimeOffset at, PerformanceViewer.Components.IFileHistory history, CancellationToken stop) =>
 {

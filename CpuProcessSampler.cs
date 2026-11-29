@@ -335,10 +335,10 @@ internal static class CpuProcessSampler
     }
 
     public static async Task<CpuProcessSample> ReadHost(CancellationToken cancellation, TimeSpan? interval = null,
-        HostProcessCpu host = null)
+        WindowsProcessCpu host = null)
     {
-        host ??= new HostProcessCpu();
-        await Task.Delay(interval ?? TimeSpan.FromSeconds(1), cancellation).ConfigureAwait(false);
-        return host.Next((int)GetActiveProcessorCount(ushort.MaxValue));
+        using var local = host == null ? new WindowsProcessCpu() : null;
+        return await (host ?? local).Sample((int)GetActiveProcessorCount(ushort.MaxValue),
+            interval ?? TimeSpan.FromSeconds(1), cancellation).ConfigureAwait(false);
     }
 }

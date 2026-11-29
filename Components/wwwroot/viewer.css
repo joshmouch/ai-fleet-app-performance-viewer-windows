@@ -42,6 +42,7 @@ p { margin: .75rem 0; }
 .view-settings { display: flex; flex-wrap: wrap; gap: .3rem; max-block-size: 54dvh; overflow: auto;
     padding: .25rem 0; border-block-end: 1px solid color-mix(in srgb, CanvasText 25%, Canvas); }
 .view-settings[hidden] { display: none; }
+.viewer-sections[hidden] { display: none; }
 .view-settings > section { min-inline-size: 0; padding: .22rem .4rem .3rem; border-radius: .25rem;
     border: 1px solid color-mix(in srgb, CanvasText 22%, Canvas); }
 .view-settings > :is(.disk-settings, .metric-history) { flex: 1 1 100%; }

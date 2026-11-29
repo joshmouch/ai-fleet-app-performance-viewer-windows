@@ -1,0 +1,11 @@
+.validation-view { flex: 1; }
+.validation-providers { padding: .12rem 0; }
+.validation-providers > .validation-provider { flex: 0 1 auto; min-inline-size: min(100%, 10rem); }
+.validation-provider .resource-card-heading { justify-content: space-between; gap: .22rem .45rem; }
+.validation-provider input { margin: 0; }
+.validation-result { display: flex; justify-content: space-between; gap: .35rem; font-size: .8rem; }
+.validation-result[data-status="pass"] { color: light-dark(#10623a, #a2e3bb); }
+.validation-result[data-status="failed"] { color: light-dark(#a32920, #ffaaa3); font-weight: 600; }
+.validation-details .resource-details-tabs { font-size: .88rem; }
+.validation-details .resource-detail-facts { gap: .45rem; }
+.validation-details .details-notice { flex: none; }
