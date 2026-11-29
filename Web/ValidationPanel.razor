@@ -186,7 +186,7 @@
         return new(ComparisonColumns, rows.Select(row => new ResourceDetailRow(
             [row.Subject, Interval(row), Verdict(row.Verdict)], [row.Reference, row.Viewer],
             DisplayValues: [ReferenceValue(row), row.Viewer is { } value ? Value(row, value) : null],
-            Hint: $"{row.Unit} · {row.End.ToLocalTime():g}"))
+            Hint: $"{row.Unit} · {row.End.ToLocalTime():d} · {Interval(row, "HH:mm:ss.fff")}"))
             .ToArray(), SortedBy: sortedBy, TextColumns: ["Measurement", "Interval", "Result"]);
     }
 
@@ -201,7 +201,7 @@
     private static string ReferenceValue(MetricResult row) => row.ReferenceUpper is { } upper
         ? $"{Value(row, row.Reference)}–{Value(row, upper)}"
         : row.ReferenceIsLowerBound ? $"≥{Value(row, row.Reference)}" : Value(row, row.Reference);
-    private static string Interval(MetricResult row) => row.Start is { } start
-        ? $"{start.ToLocalTime():HH:mm:ss.fff}–{row.End.ToLocalTime():HH:mm:ss.fff}"
-        : row.End.ToLocalTime().ToString("HH:mm:ss.fff");
+    private static string Interval(MetricResult row, string format = "HH:mm:ss") => row.Start is { } start
+        ? $"{start.ToLocalTime().ToString(format)}–{row.End.ToLocalTime().ToString(format)}"
+        : row.End.ToLocalTime().ToString(format);
 }
