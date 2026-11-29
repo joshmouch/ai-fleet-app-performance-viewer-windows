@@ -460,6 +460,17 @@ Check(!FileWindowExport.IsCollectionStatus(starting with { EventsLost = 1 }), "e
 Check(!FileWindowExport.IsCollectionStatus(starting with { Files = window.DiskPaths.Files }), "rows cannot be skipped as startup");
 Console.WriteLine("Passed sample replay, process identities, scope and directional guest accounting.");
 
+// A Disk history window from AI Fleet's execution tree: one row per process, every byte captured and none named (G2.15).
+var minuteStart = new DateTimeOffset(2026, 11, 29, 15, 31, 0, TimeSpan.Zero);
+var tree = ExecutionProcessWindow.From("win-cluster-1/windows", minuteStart, minuteStart.AddMinutes(1),
+    [new(4242, "git.exe", 100, 4096), new(4242, "git.exe", 0, 1), new(77, "node.exe", 9, 0), new(5, "idle.exe", 0, 0)]);
+Check(tree.Rows.Length == 2 && tree.Rows[0].Pid == 4242 && tree.Rows[0].WriteBytes == 4097 && tree.Rows[0].Path == "",
+    "process rows merge by process and an idle process is left out");
+Check(tree.CapturedBytes == 4206 && tree.NamedBytes == 0 && tree.KeylessBytes == 0, "every tree byte is captured and none named");
+Check(tree.Capture == ExecutionProcessWindow.From("win-cluster-1/windows", minuteStart, minuteStart.AddMinutes(1), []).Capture,
+    "one window identity per host and minute");
+Check(StoredFileWindow.Decode(tree.Encode()).Encode() == tree.Encode() && tree.DurationSeconds() == 60, "the tree window round-trips");
+
 static void Check(bool condition, string name)
 {
     if (!condition) throw new Exception("Failed " + name);
