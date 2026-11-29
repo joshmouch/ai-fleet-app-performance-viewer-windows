@@ -185,11 +185,14 @@
         }
         if (selected != null && !nodes.ContainsKey(selected)) selected = null;
         if (Archive.Active || frames.Length == 0) return;
-        var timingByHost = frames.ToDictionary(frame => frame.Host, frame => Disk ? frame.DiskPaths.End : frame.CpuEnd,
-            StringComparer.OrdinalIgnoreCase);
-        var latest = timingByHost.Values.Max();
+        var timingByHost = frames.ToDictionary(frame => frame.Host, StringComparer.OrdinalIgnoreCase);
         foreach (var node in nodes.Values)
-            TrackPoint(node, node.Host != null ? timingByHost.GetValueOrDefault(node.Host, latest) : latest);
+        {
+            bool deviceCounters = node.Kind is ResourceKind.System or ResourceKind.Host or ResourceKind.Disk;
+            DateTimeOffset At(PerformanceWindow frame) => Disk && !deviceCounters ? frame.DiskPaths.End : frame.CpuEnd;
+            TrackPoint(node, node.Host != null && timingByHost.TryGetValue(node.Host, out var host) ?
+                At(host) : frames.Max(At));
+        }
         foreach (var key in points.Keys.Where(key => !nodes.ContainsKey(key)).ToArray())
             points.Remove(key);
     }

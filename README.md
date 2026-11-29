@@ -43,7 +43,8 @@ The Disk overview breaks captured host reads and writes into Windows files, VM/W
 In **View settings → Display → Sample values**, choose **Average**, **Peak**, or **Both** (the default).
 The setting applies to CPU and Disk summaries, cards, processes and paths. The Windows collector takes two observations
 per refresh at the default sampling rate. Averages use the duration of the latest measurement window, and peaks use the
-highest observation within that window. The chart keeps earlier averages as history. Device total uses read plus write
+highest observation within that window. Trace intervals use the completion timestamps after the trace has had time to
+deliver buffered events. The chart keeps earlier averages as history. Device total uses read plus write
 from the same observation. Operation totals count the full window and peak operation counts describe a single observation.
 Older recordings with interval totals can display their averages. A dash in a peak column indicates missing observations.
 

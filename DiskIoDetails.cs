@@ -113,10 +113,13 @@ internal sealed class VolumeFileIo : IDisposable
     private readonly object lifecycle = new();
     private readonly object samples = new();
     private readonly Queue<Bucket> buckets = new();
+    private readonly SortedDictionary<long, Bucket> frameBuckets = new();
     private readonly bool frameIntervals;
     private readonly WindowsDiskActivitySamples fileActivity = new();
     private Bucket currentBucket;
     private long previousFrame;
+    private long traceStartUtc;
+    private long lateFrameBytes;
     private readonly Dictionary<int, string> processes = new();
     // Kernel-File creates name an individual open. A later filesystem event gives that
     // open's stream key, which Kernel-Disk reports in its FileObject field.
@@ -204,7 +207,7 @@ internal sealed class VolumeFileIo : IDisposable
         long DiskBytes, long NamedBytes, double Seconds, string Status, int EventsLost,
         long KeylessBytes, long OutsideScopeBytes,
         DateTimeOffset End, Dictionary<FileIoKey, FileIoTotals> VirtualPaths = null, DiskFileMeasurement[] DiskFiles = null,
-        WindowsDiskActivity FileActivity = null);
+        WindowsDiskActivity FileActivity = null, long LateBytes = 0);
     public sealed record VirtualSnapshot(VirtualDiskIo[] Entries, double Seconds, string Status, int EventsLost);
 
     public VolumeFileIo(bool details, int[] virtualDisks, VolumePathIndex index, bool frameIntervals = false)
@@ -226,7 +229,7 @@ internal sealed class VolumeFileIo : IDisposable
             if (scope.Details != details)
             {
                 detailStarted = Stopwatch.GetTimestamp();
-                foreach (var bucket in buckets)
+                foreach (var bucket in buckets.Concat(frameBuckets.Values))
                 {
                     bucket.Paths = new();
                     bucket.Processes.Clear();
@@ -237,7 +240,7 @@ internal sealed class VolumeFileIo : IDisposable
             if (next.CapturesVirtualDisks != scope.CapturesVirtualDisks)
             {
                 virtualStarted = Stopwatch.GetTimestamp();
-                foreach (var bucket in buckets)
+                foreach (var bucket in buckets.Concat(frameBuckets.Values))
                     bucket.VirtualDisks.Clear();
             }
             scope = next;
@@ -339,6 +342,7 @@ internal sealed class VolumeFileIo : IDisposable
                 source.Kernel.DiskIORead += e => RecordKernelDisk(e, false, rundownOwner);
                 source.Kernel.DiskIOWrite += e => RecordKernelDisk(e, true, rundownOwner);
             }
+            System.Threading.Volatile.Write(ref traceStartUtc, DateTimeOffset.UtcNow.UtcTicks);
             System.Threading.Volatile.Write(ref started, Stopwatch.GetTimestamp());
             status = null;
             // A marker in the completion stream also advances the clock on idle hosts.
@@ -652,23 +656,39 @@ internal sealed class VolumeFileIo : IDisposable
             : new FileIoTotals { ReadBytes = bytes, Reads = 1 };
         long now = Stopwatch.GetTimestamp() / Stopwatch.Frequency;
         long second = now / BucketSeconds * BucketSeconds;
+        var completed = frameIntervals ? e.TimeStamp.ToUniversalTime() : default;
         lock (samples)
         {
             if (selection != scope)
                 return;
-            if (!frameIntervals) Trim(now);
-            if (currentBucket == null || !frameIntervals && currentBucket.Second != second)
+            Bucket bucket;
+            if (frameIntervals)
             {
-                currentBucket = new Bucket(second);
-                buckets.Enqueue(currentBucket);
+                var completionTicks = completed.Ticks;
+                var sampleTicks = completionTicks / TimeSpan.TicksPerSecond * TimeSpan.TicksPerSecond;
+                // If a buffer arrived after a recorded boundary, retain it in the next
+                // usable window and account for it explicitly.
+                if (completionTicks < previousFrame) lateFrameBytes += bytes;
+                sampleTicks = Math.Max(sampleTicks, previousFrame);
+                if (!frameBuckets.TryGetValue(sampleTicks, out bucket))
+                    frameBuckets.Add(sampleTicks, bucket = new(sampleTicks));
             }
-            var bucket = currentBucket;
+            else
+            {
+                Trim(now);
+                if (currentBucket == null || currentBucket.Second != second)
+                {
+                    currentBucket = new Bucket(second);
+                    buckets.Enqueue(currentBucket);
+                }
+                bucket = currentBucket;
+            }
             if (virtualPath != null)
                 FileIoTotals.AddTo(bucket.VirtualDisks, (disk, virtualPath), count);
             if (!detail)
                 return;
             if (frameIntervals && fileKey != 0)
-                fileActivity.Record(e.TimeStamp.ToUniversalTime(), fileKey, count);
+                fileActivity.Record(completed, fileKey, count);
             var key = new FileIoKey(pid, process, "");
             FileIoTotals.AddTo(bucket.Processes, (disk, key), count);
             if (file == null)
@@ -702,7 +722,7 @@ internal sealed class VolumeFileIo : IDisposable
         var pathBuckets = new List<Dictionary<DiskPathKey, FileIoTotals>>();
         var readPaths = byPath || virtualPaths != null || virtualDisk != null;
         long diskBytes = 0, namedBytes = 0;
-        long keyless = 0, outsideScope = 0;
+        long keyless = 0, outsideScope = 0, lateBytes = 0;
         bool Includes(int number) => disk.HasValue ? number == disk.Value : diskScope == null || diskScope.Contains(number);
         double seconds;
         DateTimeOffset end;
@@ -723,10 +743,32 @@ internal sealed class VolumeFileIo : IDisposable
                 candidate.Start >= lastTraceLoss)
                 recent = candidate;
             long bucketEdge = (now - WindowSeconds) / BucketSeconds * BucketSeconds;
-            long floor = Math.Max(start, frameIntervals ? previousFrame : bucketEdge * Stopwatch.Frequency);
-            seconds = start == 0 ? 0 : Math.Max(0, Stopwatch.GetElapsedTime(floor, timestamp).TotalSeconds);
-            if (!frameIntervals) Trim(now);
-            foreach (var bucket in buckets)
+            IEnumerable<Bucket> captured = buckets;
+            if (frameIntervals)
+            {
+                long first = Math.Max(previousFrame, System.Threading.Volatile.Read(ref traceStartUtc));
+                long through = first == 0 ? 0 : Math.Max(first, fileActivity.CompleteBefore(end));
+                var complete = through > first
+                    ? frameBuckets.TakeWhile(pair => pair.Key < through).ToArray() : [];
+                captured = complete.Select(pair => pair.Value);
+                foreach (var pair in complete) frameBuckets.Remove(pair.Key);
+                if (through > first)
+                {
+                    seconds = (through - first) / (double)TimeSpan.TicksPerSecond;
+                    end = new DateTimeOffset(through, TimeSpan.Zero);
+                    previousFrame = through;
+                    lateBytes = lateFrameBytes;
+                    lateFrameBytes = 0;
+                }
+                else seconds = 0;
+            }
+            else
+            {
+                long floor = Math.Max(start, bucketEdge * Stopwatch.Frequency);
+                seconds = start == 0 ? 0 : Math.Max(0, Stopwatch.GetElapsedTime(floor, timestamp).TotalSeconds);
+                Trim(now);
+            }
+            foreach (var bucket in captured)
             {
                 if (virtualDisk == null)
                 {
@@ -745,14 +787,6 @@ internal sealed class VolumeFileIo : IDisposable
                     pathBuckets.Add(!frameIntervals && bucket == currentBucket ? new(bucket.Paths) : bucket.Paths);
                 if (byPath && virtualDisk == null)
                     keyless += bucket.KeylessBytes.Where(entry => Includes(entry.Key)).Sum(entry => entry.Value);
-            }
-            if (frameIntervals)
-            {
-                // The next completion opens a new interval. File names and request
-                // identities stay alive so an open file can span multiple frames.
-                previousFrame = timestamp;
-                currentBucket = null;
-                buckets.Clear();
             }
         }
         var pending = queryOpenFiles && readPaths ? new Dictionary<int, long>() : null;
@@ -806,7 +840,7 @@ internal sealed class VolumeFileIo : IDisposable
         if (pending != null) fileNameQueries.Resolve(pending);
         return new Snapshot(byPath ? entries : processTotals, diskBytes, namedBytes, seconds, status,
             loss, keyless, outsideScope, end, virtualPaths, diskFiles?.Where(pair => pair.Value.Operations > 0)
-                .Select(pair => new DiskFileMeasurement(pair.Key.Disk, pair.Key.File, pair.Value)).ToArray(), recent);
+                .Select(pair => new DiskFileMeasurement(pair.Key.Disk, pair.Key.File, pair.Value)).ToArray(), recent, lateBytes);
     }
 
     private string VirtualPath(string path) => VmDiskIo.Normalize(scope.Paths.Resolve(path, null) ?? path);

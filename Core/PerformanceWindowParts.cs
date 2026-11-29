@@ -14,6 +14,7 @@ public static class PerformanceWindowParts
             CapturedBytes = paths.Sum(path => path.CapturedBytes),
             NamedBytes = paths.Sum(path => path.NamedBytes),
             KeylessBytes = paths.Sum(path => path.KeylessBytes),
+            LateBytes = paths.Sum(path => path.LateBytes),
             Files = JoinFiles(paths.SelectMany(path => path.Files))
         };
         return last with

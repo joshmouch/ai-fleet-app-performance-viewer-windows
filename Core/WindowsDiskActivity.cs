@@ -18,6 +18,9 @@ public sealed class WindowsDiskActivitySamples
     public void Advance(DateTimeOffset heartbeat) =>
         traceSecond = Math.Max(traceSecond, heartbeat.UtcTicks / TimeSpan.TicksPerSecond);
 
+    public long CompleteBefore(DateTimeOffset at) =>
+        Math.Max(0, Math.Min(at.UtcTicks / TimeSpan.TicksPerSecond, traceSecond) - 1) * TimeSpan.TicksPerSecond;
+
     public void Record(DateTimeOffset at, ulong fileObject, FileIoTotals completed)
     {
         if (fileObject == 0) return;
@@ -32,7 +35,7 @@ public sealed class WindowsDiskActivitySamples
     {
         // Leave a full second behind the processed trace for out-of-order buffers.
         long now = at.UtcTicks / TimeSpan.TicksPerSecond;
-        long second = Math.Min(now, traceSecond) - 2;
+        long second = CompleteBefore(at) / TimeSpan.TicksPerSecond - 1;
         if (second <= now - samples.Length) return null;
         var sample = samples[second % samples.Length];
         return new(new DateTimeOffset(second * TimeSpan.TicksPerSecond, TimeSpan.Zero),

@@ -59,6 +59,8 @@ internal static class WindowsDiskConformance
             var lower = SumSlices(window.Start.UtcTicks, window.End.UtcTicks, includeEdges: false);
             var upper = SumSlices(window.Start.UtcTicks, window.End.UtcTicks, includeEdges: true);
             var difference = Difference(window.Viewer.TotalBytes, lower.Total.TotalBytes, upper.Total.TotalBytes);
+            var readDifference = Difference(window.Viewer.ReadBytes, lower.Total.ReadBytes, upper.Total.ReadBytes);
+            var writeDifference = Difference(window.Viewer.WriteBytes, lower.Total.WriteBytes, upper.Total.WriteBytes);
             var headerSamples = window.FileActivity.Select(sample =>
             {
                 var reference = SumSlices(sample.Start.UtcTicks, sample.End.UtcTicks, includeEdges: false).FileActivity;
@@ -69,15 +71,15 @@ internal static class WindowsDiskConformance
             var fileError = headerSamples.Sum(sample => Math.Abs(sample.Viewer.TotalBytes - sample.Reference.TotalBytes));
             var headerPassed = headerSamples.Length >= 3 && fileBytes > 0 && fileError <= fileBytes * Tolerance &&
                 headerSamples.All(sample => sample.Reference.TotalBytes < 250_000_000 || sample.ErrorPercent <= 100 * Tolerance);
-            var withinTolerance = lower.Total.TotalBytes != 0 && difference <= Tolerance && headerPassed;
+            var withinTolerance = lower.Total.TotalBytes != 0 && difference <= Tolerance &&
+                readDifference <= Tolerance && writeDifference <= Tolerance && headerPassed;
             passed &= withinTolerance;
             Console.WriteLine(JsonSerializer.Serialize(new
             {
                 window.Start, window.End, window.Frames, window.Viewer, window.WindowsSystem,
-                window.WindowsSystemWithoutPath, window.DeviceMbPerSecond,
+                window.WindowsSystemWithoutPath, window.DeviceMbPerSecond, window.LateBytes,
                 ReferenceLower = lower, ReferenceUpper = upper, ErrorPercent = 100 * difference,
-                ReadErrorPercent = 100 * Difference(window.Viewer.ReadBytes, lower.Total.ReadBytes, upper.Total.ReadBytes),
-                WriteErrorPercent = 100 * Difference(window.Viewer.WriteBytes, lower.Total.WriteBytes, upper.Total.WriteBytes),
+                ReadErrorPercent = 100 * readDifference, WriteErrorPercent = 100 * writeDifference,
                 FileActivity = headerSamples, FileActivityErrorPercent = fileBytes == 0 ? (double?)null : 100.0 * fileError / fileBytes,
                 FileActivityPassed = headerPassed,
                 Passed = withinTolerance
@@ -182,7 +184,7 @@ internal static class WindowsDiskConformance
             window.Record(disk.End, measured, systemTotals,
                 DiskIoMerge.Sum(system.Where(file => file.File.Path.Length == 0).Select(file => file.Totals)),
                 resources.Disks.Sum(d => d.ReadMiB.GetValueOrDefault() + d.WriteMiB.GetValueOrDefault()) * disk.Seconds,
-                activity);
+                activity, disk.LateBytes);
             if ((window.End - window.Start).TotalSeconds < WindowSeconds) continue;
             windows.Add(window);
             window = null;
@@ -223,17 +225,19 @@ internal static class WindowsDiskConformance
         public int Frames { get; private set; }
         public List<WindowsDiskActivity> FileActivity { get; } = [];
         public FileIoTotals Viewer, WindowsSystem, WindowsSystemWithoutPath;
+        public long LateBytes { get; private set; }
         private double deviceMiB;
         public double DeviceMbPerSecond => deviceMiB * 1.048576 / (End - Start).TotalSeconds;
 
         public void Record(DateTimeOffset end, FileIoTotals viewer, FileIoTotals system, FileIoTotals systemWithoutPath,
-            double measuredDeviceMiB, WindowsDiskActivity activity)
+            double measuredDeviceMiB, WindowsDiskActivity activity, long lateBytes)
         {
             End = end;
             Frames++;
             Viewer.Add(viewer);
             WindowsSystem.Add(system);
             WindowsSystemWithoutPath.Add(systemWithoutPath);
+            LateBytes += lateBytes;
             deviceMiB += measuredDeviceMiB;
             if (FileActivity.Count == 0 || FileActivity[^1].Start < activity.Start) FileActivity.Add(activity);
         }

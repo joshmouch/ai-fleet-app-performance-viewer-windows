@@ -4,7 +4,7 @@ public sealed record MeasuredFile(FileIoKey File, FileIoTotals Totals);
 
 public sealed record DiskPathWindow(DateTimeOffset End, double Seconds, int? Disk, string Status,
     int EventsLost, long CapturedBytes, long NamedBytes, long KeylessBytes, MeasuredFile[] Files, string Scope = "host",
-    WindowsDiskActivity FileActivity = null)
+    WindowsDiskActivity FileActivity = null, long LateBytes = 0)
 {
     public void RequireHostAggregate()
     {
