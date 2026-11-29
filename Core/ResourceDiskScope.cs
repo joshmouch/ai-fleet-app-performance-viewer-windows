@@ -10,14 +10,14 @@ public static class ResourceDiskScope
         if (node.Kind is ResourceKind.WindowsIo or ResourceKind.UnattributedIo)
         {
             var workload = node.Kind == ResourceKind.WindowsIo ? DiskIoWorkload.WindowsFile : DiskIoWorkload.Unattributed;
-            return AttributeKernelIo(SelectFiles(frame, null, null, includeAll)
+            return AttributeKernelIo(SelectFiles(frame, null, null, includeAll, attributeKernel)
                 .Where(file => DiskIoBreakdown.Classify(file.File.Path) == workload)
                 .Select(file => new DiskIoRow(file.File, frame.Host, file.Totals)), attributeKernel: attributeKernel);
         }
 
         var backing = BackingPaths(frame, node, includeAll);
         var files = SelectFiles(frame, node.Disk,
-            node.Kind is ResourceKind.VirtualDisk or ResourceKind.VirtualMachine ? backing : null, includeAll)
+            node.Kind is ResourceKind.VirtualDisk or ResourceKind.VirtualMachine ? backing : null, includeAll, attributeKernel)
             .Where(row => node.FolderPath == null || DiskPathHierarchy.Contains(node.FolderPath, row.File.Path))
             .GroupBy(row => row.File).Select(group => new MeasuredFile(group.Key, DiskIoMerge.Sum(group.Select(row => row.Totals))))
             .ToArray();
@@ -107,17 +107,24 @@ public static class ResourceDiskScope
             .Select(file => file.Path).ToHashSet(PathComparer);
     }
 
-    private static IEnumerable<MeasuredFile> SelectFiles(PerformanceWindow frame, int? disk, HashSet<string>? backing, bool includeAll)
+    private static IEnumerable<MeasuredFile> SelectFiles(PerformanceWindow frame, int? disk, HashSet<string>? backing,
+        bool includeAll, bool attributeKernel = false)
     {
         if (frame.Resources is not { } samples)
             return disk.HasValue ? [] : backing == null ? frame.DiskPaths.Files
                 : frame.DiskPaths.Files.Where(file => backing.Contains(file.File.Path));
 
         var visible = VisibleNumbers(samples, includeAll);
-        if (disk == null && visible == null && backing == null) return frame.DiskPaths.Files;
+        var devices = attributeKernel ? samples.Disks.Where(disk => disk.Mounts.Length == 0 &&
+            !disk.StorageSpaces && disk.Kind != null).Select(disk => disk.Number).ToHashSet() : null;
+        if (disk == null && visible == null && backing == null && (devices is not { Count: > 0 } || samples.Files.Length == 0))
+            return frame.DiskPaths.Files;
         return samples.Files.Where(row => (disk.HasValue ? row.Number == disk : visible == null || visible.Contains(row.Number)) &&
             (backing == null || backing.Contains(row.File.Path)))
-            .Select(row => new MeasuredFile(row.File, row.Totals));
+            .Select(row => new MeasuredFile(row.File.Pid == 4 && row.File.Path.Length == 0 &&
+                devices?.Contains(row.Number) == true
+                ? row.File with { Pid = -1, Process = $"Disk {row.Number} · device I/O" }
+                : row.File, row.Totals));
     }
 
     private static HashSet<int>? VisibleNumbers(ResourceMeasurements samples, bool includeAll) =>

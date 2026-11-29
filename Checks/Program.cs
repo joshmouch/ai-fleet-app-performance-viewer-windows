@@ -1,3 +1,9 @@
+if (args is ["--disk-conformance", var viewer])
+{
+    await WindowsDiskConformance.RunAsync(new Uri(viewer));
+    return;
+}
+
 // Exercise the same public contract and reconciliation the clients consume.
 var unknown = new FileIoKey(4, "System", "");
 var backing = new FileIoKey(4, "System", @"D:\vm\disk.vhdx");
@@ -205,6 +211,22 @@ Check(kernelRows[0] is { Machine: "guest-one", Key.Process: "Virtual disk · dis
 Check(ResourceDiskScope.AttributeKernelIo(kernelTrace, attributeKernel: false).SequenceEqual(kernelTrace),
     "turning off Windows System attribution retains the original process IDs, paths and totals");
 var kernelScope = ResourceTree.Build(true, [layered], (_, _) => true, includeAllDisks: true);
+var unmountedIo = measuredWindow with
+{
+    DiskPaths = measuredWindow.DiskPaths with
+    {
+        Files = [new(unknown, DiskIoMerge.Sum([raw[unknown], raw[unknown]])), new(backing, raw[backing])]
+    },
+    Resources = measuredWindow.Resources with { Files = [.. measuredWindow.Resources.Files, new(71, unknown, raw[unknown])] }
+};
+var unmountedScope = ResourceTree.Build(true, [unmountedIo], (_, _) => true, includeAllDisks: true);
+var withDevices = ResourceDiskScope.Rows(unmountedIo, unmountedScope, _ => true, includeAll: true);
+Check(withDevices.Single(row => row.Key.Process == "Disk 71 · device I/O").Totals.Equals(raw[unknown]) &&
+    withDevices.Single(row => row.Key.Process == "Unattributed Windows disk I/O").Totals.Equals(raw[unknown]) &&
+    DiskIoMerge.Sum(withDevices.Select(row => row.Totals)).Equals(unmountedIo.DiskPaths.Totals()) &&
+    ResourceDiskScope.Rows(unmountedIo, unmountedScope, _ => false, includeAll: true, attributeKernel: false)
+        .Single(row => row.Key == unknown).Totals.Equals(unmountedIo.DiskPaths.Files[0].Totals),
+    "all-disk details retain the device number of pathless requests on an unmounted device without inventing a file path");
 var guestsWithRawKernel = ResourceDiskScope.Rows(layered, kernelScope, _ => true, includeAll: true, attributeKernel: false);
 var filesWithGuestsOff = ResourceDiskScope.Rows(layered, kernelScope, _ => false, includeAll: true);
 Check(guestsWithRawKernel.Any(row => row.Key.Path == "/repo/a" && row.Guest.HasValue) &&

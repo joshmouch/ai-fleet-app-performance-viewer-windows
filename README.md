@@ -45,6 +45,26 @@ Disk details expand Windows kernel I/O into guest processes when their samples i
 In **View settings**, **Disk details** → **Break down Windows System I/O** is on by default. Turn it off
 to retain the Windows System (PID 4) name for host requests that remain after guest expansion.
 **Show activity inside guests** controls the separate expansion into guest processes and paths.
+Unidentified files on unmounted devices keep their disk number in the details. They still contribute to the
+unattributed path total. With **Include all disks**, device I/O and the volumes it backs can both be counted.
+
+### Live Windows disk acceptance
+
+With Source mode already collecting on the local Windows host, run this check from an elevated shell.
+Use the local Source server origin if its address differs.
+
+```powershell
+dotnet build Checks/PerformanceViewer.Checks.csproj -c Release
+dotnet Checks/bin/Release/net10.0/PerformanceViewer.Checks.dll --disk-conformance http://127.0.0.1:5217
+```
+
+The test opens an in-memory reader for read and write completions from the Windows Kernel-Disk provider that
+Resource Monitor uses. It compares all-disk totals over three matched intervals of at least 60 seconds.
+It permits a 5% difference in combined bytes and reports the read and write differences separately. The
+reference bounds account for the 100 ms buckets at the start and end of each interval. It also requires exact
+read bytes, write bytes, reads and writes across the host and per-disk data, the attributed rows, and the
+PID 4 split. Each window produces a JSON result. Device counter rates and PID 4 completion totals are
+reported alongside the reference. The Resource Monitor UI's rate calculation is outside this provider comparison.
 
 Card colors use the same scale at every nesting level. CPU colors show the share of total host CPU capacity, including for individual logical processors. Disk colors show the share of captured host read and write bytes in the current disk coverage. Grouping, search, and drilling into a card keep that host reference. A guest device shows its own file rates, including cached I/O, and takes its color from the host traffic of its mapped backing file. Devices with a shared backing file stay neutral when their individual host shares are unavailable.
 
