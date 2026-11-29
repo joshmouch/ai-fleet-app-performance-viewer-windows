@@ -2,15 +2,9 @@
 @using Microsoft.AspNetCore.Components.Web
 
 <div class="resource-chart @(Compact ? "resource-chart-compact" : "")" title="@MeasurementHint">
-    @if (MetricsVisible && (Current.Length > 0 || HostIoShare != null || FileActivity != null))
+    @if (MetricsVisible && (Current.Length > 0 || HostIoShare != null))
     {
         <dl class="resource-metrics">
-            @if (FileActivity is { } activity)
-            {
-                <div title="@FileActivityHint(activity)">
-                    <dt>Disk Activity (1 s)</dt><dd>@FormatRate(activity.MegabytesPerSecond) MB/s</dd>
-                </div>
-            }
             @foreach (var metric in Current)
             {
                 <div class="@metric.Class" title="@metric.Hint"><dt>
@@ -93,7 +87,6 @@
     [Parameter] public bool Metrics { get; set; } = true;
     [Parameter] public bool Stored { get; set; }
     [Parameter] public DiskIoBreakdown? Breakdown { get; set; }
-    [Parameter] public WindowsDiskActivity? FileActivity { get; set; }
     [Parameter] public IReadOnlyList<ResourcePoint> History { get; set; } = [];
 
     private bool HideGraph, HideMetrics;
@@ -105,6 +98,9 @@
         new("Read", " MiB/s", "read", r => r.Read),
         new("Write", " MiB/s", "write", r => r.Write),
         new("Peak active time", "%", "active", r => r.Active)];
+    private static readonly Metric DiskTotal = new("Total", " MiB/s", "total", r => RoundRate(r.Read) + RoundRate(r.Write),
+        "Read and write added over the same sample.");
+    private static readonly Metric[] DiskOverviewMetrics = [DiskTotal, .. DiskMetrics];
     private static readonly Metric[] CpuMetrics = [
         new("CPU busy", "%", "read", r => r.Active),
         new("Windows CPU", "%", "write", r => r.Windows),
@@ -119,17 +115,14 @@
     [
         new("Attributed host CPU", "%", "read", r => r.Active, "CPU attributed to sampled processes in this WSL distribution.")
     ];
-    private Metric[] AvailableMetrics => Disk ? DiskMetrics : Node.Kind switch
+    private Metric[] AvailableMetrics => Disk ? (Controls ? DiskOverviewMetrics : DiskMetrics) : Node.Kind switch
     {
         ResourceKind.System or ResourceKind.Host => CpuMetrics,
         ResourceKind.VirtualMachine => VmCpuMetrics,
         ResourceKind.GuestCpuDistribution => DistroCpuMetrics,
         _ => [CpuMetrics[0]]
     };
-    private bool HasMetrics => Current.Length > 0 || HostIoShare != null || Breakdown.HasValue || FileActivity != null;
-    private static string FileActivityHint(WindowsDiskActivity activity) =>
-        $"Host-wide file-backed disk completions from {activity.Start.ToLocalTime():HH:mm:ss} to {activity.End.ToLocalTime():HH:mm:ss}. "
-        + $"Read {activity.Totals.ReadBytes:N0} B/s and write {activity.Totals.WriteBytes:N0} B/s. Total {activity.BytesPerSecond:N0} B/s.";
+    private bool HasMetrics => Current.Length > 0 || HostIoShare != null || Breakdown.HasValue;
     private string? HostIoShare => Disk && Node.Kind is not (ResourceKind.System or ResourceKind.Host) && Node.HostShare is double share
         ? FormatShare(share) : null;
     private static string FormatShare(double share) => share is > 0 and < .0001 ? $"<{.0001:P2}" : $"{share:P2}";
@@ -152,7 +145,7 @@
         ResourceKind.GuestDevice => $"Guest {metric.Label.ToLowerInvariant()}",
         ResourceKind.Disk when metric.Class == "active" => "Active time",
         ResourceKind.Disk or ResourceKind.System or ResourceKind.Host
-            when Disk && Breakdown.HasValue && !Stored && metric.Unit != "%" => $"Device {metric.Label.ToLowerInvariant()}",
+            when Disk && Controls && !Stored && metric.Unit != "%" => $"Device {metric.Label.ToLowerInvariant()}",
         ResourceKind.CpuGroup when Node.MeasuredAt.HasValue => "Host CPU",
         _ => metric.Label
     };
@@ -162,7 +155,7 @@
         var metrics = AvailableMetrics;
         Current = metrics.Where(metric => Known(metric.Read(Node.Reading))).ToArray();
         Plotted = !Compact && !Stored
-            ? metrics.Where(metric => HasTrend(metric)).ToArray() : [];
+            ? metrics.Where(metric => metric != DiskTotal && HasTrend(metric)).ToArray() : [];
     }
     private static bool Known(double? value) => value is double number && double.IsFinite(number);
     private bool HasTrend(Metric metric)
@@ -175,8 +168,10 @@
     private string Format(Metric metric)
     {
         if (metric.Read(Node.Reading) is not double value) return "—";
+        if (Disk && Controls && metric.Unit != "%") return $"{RoundRate(value):0.##}{metric.Unit}";
         return Disk && value is > 0 and < .005 ? $"<{.01:0.00}{metric.Unit}" : $"{value:0.##}{metric.Unit}";
     }
+    private static double? RoundRate(double? rate) => rate is double value ? Math.Round(value, 2) : null;
     private static string FormatRate(double value) => value is > 0 and < .005 ? $"<{.01:0.00}" : $"{value:0.##}";
     private double RateMaximum => Math.Max(1, Math.Max(Math.Max(Node.Reading.Read ?? 0, Node.Reading.Write ?? 0),
         History.Select(point => Math.Max(point.Reading.Read ?? 0, point.Reading.Write ?? 0)).DefaultIfEmpty().Max()));
