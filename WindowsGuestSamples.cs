@@ -18,6 +18,8 @@ internal sealed class WindowsGuestSamples : IAsyncDisposable
     private Task<GuestCpuWindow> pendingCpu;
     private GuestCpuWindow lastCpu;
 
+    internal VmDiskOwners FindOwner(string path) => disks?.GetValueOrDefault(VmDiskIo.Normalize(path));
+
     public WindowsGuestSamples(VolumePathIndex paths)
     {
         this.paths = paths;
@@ -73,8 +75,10 @@ internal sealed class WindowsGuestSamples : IAsyncDisposable
         }
     }
 
-    public async Task<GuestWindow> Read(VolumeFileIo.Snapshot snapshot, TimeSpan interval)
+    public async Task<GuestWindow> Read(VolumeFileIo.Snapshot snapshot, TimeSpan interval, bool part, DateTimeOffset hostEnd)
     {
+        if (part && pendingCpu is { IsCompleted: false } pending)
+            await Task.WhenAny(pending, Task.Delay(TimeSpan.FromMilliseconds(150), stop.Token));
         await ConsumeCpu();
         var selected = targets.Select(t => t.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var groups = GuestDiskWatches.Candidates(snapshot.Entries, disks, selected);
@@ -83,12 +87,27 @@ internal sealed class WindowsGuestSamples : IAsyncDisposable
         {
             var disk = group.Key;
             var sample = watches.Read(disk);
-            var files = sample.Paths.Select(p => new MeasuredFile(p.Key, p.Value)).ToArray();
+            if (sample == null) return null;
+            var end = snapshot.End;
+            var start = end.AddSeconds(-snapshot.Seconds);
+            var selectedSamples = part ? (sample.Samples ?? []).Where(row => row.End > start && row.End <= end).ToArray() : [];
+            var paths = sample.Paths;
+            var seconds = sample.Seconds;
+            if (part)
+            {
+                paths = new();
+                foreach (var measured in selectedSamples)
+                    foreach (var row in measured.Value.Rows)
+                        row.AddTo(paths);
+                seconds = selectedSamples.Sum(row => row.Value.Seconds);
+            }
+            var files = paths.Select(p => new MeasuredFile(p.Key, p.Value)).ToArray();
             return new GuestDiskWindow(disk.VMName, disk.ExpansionTarget, sample.Device,
                 group.Select(p => p.Key.Path).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
-                sample.Seconds, files, sample.Limited, sample.Error);
-        }).ToArray();
-        var cpu = lastCpu != null && snapshot.End - lastCpu.End <= interval + TimeSpan.FromSeconds(10) ? lastCpu : null;
+                seconds, files, part ? selectedSamples.Any(row => row.Value.Limited) : sample.Limited, sample.Error);
+        }).OfType<GuestDiskWindow>().ToArray();
+        var cpu = lastCpu != null && (part ? lastCpu.End == hostEnd :
+            snapshot.End - lastCpu.End <= interval + TimeSpan.FromSeconds(10)) ? lastCpu : null;
         return new GuestWindow(cpu, guests, inventoryStatus, cpuStatus);
     }
 
