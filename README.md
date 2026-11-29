@@ -40,6 +40,11 @@ All groupings use the same system totals. A VHDX's Processes and Paths include g
 
 The Disk overview breaks captured host reads and writes into Windows files, VM/WSL disk files, and unattributed I/O. Its totals cover the file trace window. The timeline reports the device-counter rates and peak active time. At system and host scope, the overview shows how many measured disk instances it includes and the rate reported separately by any excluded instances. Those rates can overlap where a volume and its backing drives both report the same I/O.
 
+On a single live Windows host, **Disk Activity (1 s)** shows host-wide file-backed disk completions in decimal MB/s.
+This is the measurement to compare with Resource Monitor’s **Disk Activity** header. Its tooltip shows the exact
+sample interval and read, write, and total B/s. Windows and the viewer can update on different ticks.
+Device read and write still use the device counters and the selected device coverage over the viewer’s update interval.
+
 Disk details expand Windows kernel I/O into guest processes when their samples identify the activity. Remaining kernel requests appear under the measured virtual disk, Windows file, filesystem metadata, or paging workload. Requests without a path are shown as unattributed Windows disk I/O. A backing file shared by multiple guest devices keeps its host bytes on the backing file. The guest device rows still show their own measured file activity.
 
 In **View settings**, **Disk details** → **Break down Windows System I/O** is on by default. Turn it off
@@ -64,7 +69,10 @@ It permits a 5% difference in combined bytes and reports the read and write diff
 reference bounds account for the 100 ms buckets at the start and end of each interval. It also requires exact
 read bytes, write bytes, reads and writes across the host and per-disk data, the attributed rows, and the
 PID 4 split. Each window produces a JSON result. Device counter rates and PID 4 completion totals are
-reported alongside the reference. The Resource Monitor UI's rate calculation is outside this provider comparison.
+reported alongside the reference. The check also compares the overview's one-second **Disk Activity** values
+with the independent manifest trace. It uses the exact UTC second and only completions with a file object,
+then checks that the sum of the absolute byte differences across the sampled seconds stays within 5% of the
+reference bytes. The independent trace supplies the reference even when the Resource Monitor window is stale.
 
 Card colors use the same scale at every nesting level. CPU colors show the share of total host CPU capacity, including for individual logical processors. Disk colors show the share of captured host read and write bytes in the current disk coverage. Grouping, search, and drilling into a card keep that host reference. A guest device shows its own file rates, including cached I/O, and takes its color from the host traffic of its mapped backing file. Devices with a shared backing file stay neutral when their individual host shares are unavailable.
 

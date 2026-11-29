@@ -38,18 +38,20 @@ internal static class WindowsDiskConformance
         var traceStart = DateTimeOffset.UtcNow;
         var processing = Task.Run(source.Process);
         List<DiskWindow> windows;
+        int lost;
         try
         {
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds((WindowCount + 1) * WindowSeconds));
             windows = await ReadWindowsAsync(http, endpoint, traceStart, deadline.Token);
+            lost = session.EventsLost;
         }
         finally
         {
             session.Stop();
             await processing.WaitAsync(TimeSpan.FromSeconds(6));
         }
-        if (source.EventsLost != 0)
-            throw new InvalidDataException($"The reference provider lost {source.EventsLost} events.");
+        if (lost != 0)
+            throw new InvalidDataException($"The reference provider lost {lost} events.");
 
         var passed = true;
         foreach (var window in windows)
@@ -57,7 +59,17 @@ internal static class WindowsDiskConformance
             var lower = SumSlices(window.Start.UtcTicks, window.End.UtcTicks, includeEdges: false);
             var upper = SumSlices(window.Start.UtcTicks, window.End.UtcTicks, includeEdges: true);
             var difference = Difference(window.Viewer.TotalBytes, lower.Total.TotalBytes, upper.Total.TotalBytes);
-            var withinTolerance = lower.Total.TotalBytes != 0 && difference <= Tolerance;
+            var headerSamples = window.FileActivity.Select(sample =>
+            {
+                var reference = SumSlices(sample.Start.UtcTicks, sample.End.UtcTicks, includeEdges: false).FileActivity;
+                var error = Difference(sample.BytesPerSecond, reference.TotalBytes, reference.TotalBytes);
+                return new { sample.Start, sample.End, Viewer = sample.Totals, Reference = reference, ErrorPercent = 100 * error };
+            }).ToArray();
+            var fileBytes = headerSamples.Sum(sample => sample.Reference.TotalBytes);
+            var fileError = headerSamples.Sum(sample => Math.Abs(sample.Viewer.TotalBytes - sample.Reference.TotalBytes));
+            var headerPassed = headerSamples.Length >= 3 && fileBytes > 0 && fileError <= fileBytes * Tolerance &&
+                headerSamples.All(sample => sample.Reference.TotalBytes < 250_000_000 || sample.ErrorPercent <= 100 * Tolerance);
+            var withinTolerance = lower.Total.TotalBytes != 0 && difference <= Tolerance && headerPassed;
             passed &= withinTolerance;
             Console.WriteLine(JsonSerializer.Serialize(new
             {
@@ -66,21 +78,24 @@ internal static class WindowsDiskConformance
                 ReferenceLower = lower, ReferenceUpper = upper, ErrorPercent = 100 * difference,
                 ReadErrorPercent = 100 * Difference(window.Viewer.ReadBytes, lower.Total.ReadBytes, upper.Total.ReadBytes),
                 WriteErrorPercent = 100 * Difference(window.Viewer.WriteBytes, lower.Total.WriteBytes, upper.Total.WriteBytes),
+                FileActivity = headerSamples, FileActivityErrorPercent = fileBytes == 0 ? (double?)null : 100.0 * fileError / fileBytes,
+                FileActivityPassed = headerPassed,
                 Passed = withinTolerance
             }, Json));
         }
         if (!passed)
-            throw new InvalidDataException("Viewer transfer bytes differed from the Resource Monitor disk provider by more than 5%.");
+            throw new InvalidDataException("Viewer transfer bytes or Disk Activity totals differed from the matching Windows reference by more than 5%.");
 
         void Record(TraceEvent entry)
         {
             var id = (int)entry.ID;
             if (entry.ProviderGuid != KernelDisk || id is not (10 or 11)) return;
 
-            // DiskNumber and IrpFlags precede the manifest's UInt32 TransferSize.
+            // Decode the manifest independently of the viewer's ETW parser.
             var payload = entry.EventData();
-            if (payload.Length < 12) throw new InvalidDataException("Missing Kernel-Disk TransferSize.");
+            if (payload.Length < 24 + entry.PointerSize) throw new InvalidDataException("Missing Kernel-Disk FileObject.");
             long bytes = BitConverter.ToUInt32(payload, 8);
+            ulong fileObject = entry.PointerSize == 8 ? BitConverter.ToUInt64(payload, 24) : BitConverter.ToUInt32(payload, 24);
             if (bytes == 0) return;
             long slice = entry.TimeStamp.ToUniversalTime().Ticks / SliceTicks;
             var count = id == 10 ? new FileIoTotals { ReadBytes = bytes, Reads = 1 }
@@ -88,6 +103,7 @@ internal static class WindowsDiskConformance
             var totals = slices.GetValueOrDefault(slice);
             totals.Total.Add(count);
             if (entry.ProcessID == 4) totals.WindowsSystem.Add(count);
+            if (fileObject != 0) totals.FileActivity.Add(count);
             slices[slice] = totals;
         }
 
@@ -101,6 +117,7 @@ internal static class WindowsDiskConformance
                 {
                     totals.Total.Add(slice.Total);
                     totals.WindowsSystem.Add(slice.WindowsSystem);
+                    totals.FileActivity.Add(slice.FileActivity);
                 }
             }
             return totals;
@@ -150,9 +167,17 @@ internal static class WindowsDiskConformance
             CheckProjection(projected, measured);
             CheckProjection(ResourceDiskScope.Rows(kernelOnly, host, _ => true, includeAll: true), systemTotals);
             window ??= new(start);
+            if (disk.FileActivity is not { } activity || activity.End > disk.End)
+                throw new InvalidDataException("Source mode is missing a valid, timestamped one-second Disk Activity measurement.");
+            if (activity.Start < traceStart)
+            {
+                window = null;
+                continue;
+            }
             window.Record(disk.End, measured, systemTotals,
                 DiskIoMerge.Sum(system.Where(file => file.File.Path.Length == 0).Select(file => file.Totals)),
-                resources.Disks.Sum(d => d.ReadMiB.GetValueOrDefault() + d.WriteMiB.GetValueOrDefault()) * disk.Seconds);
+                resources.Disks.Sum(d => d.ReadMiB.GetValueOrDefault() + d.WriteMiB.GetValueOrDefault()) * disk.Seconds,
+                activity);
             if ((window.End - window.Start).TotalSeconds < WindowSeconds) continue;
             windows.Add(window);
             window = null;
@@ -176,26 +201,28 @@ internal static class WindowsDiskConformance
     }
 
     private static double Difference(long measured, long lower, long upper) =>
-        measured < lower ? (double)(lower - measured) / lower : measured > upper && upper != 0
-            ? (double)(measured - upper) / upper : 0;
+        measured < lower ? (double)(lower - measured) / lower : measured > upper
+            ? (double)(measured - upper) / Math.Max(1, upper) : 0;
 
     private sealed record SourceFrame(bool Selected, bool Replay, bool Stale, PerformanceWindow? Frame);
     private struct TraceSlice
     {
         [JsonInclude] public FileIoTotals Total;
         [JsonInclude] public FileIoTotals WindowsSystem;
+        [JsonIgnore] public FileIoTotals FileActivity;
     }
     private sealed class DiskWindow(DateTimeOffset start)
     {
         public DateTimeOffset Start { get; } = start;
         public DateTimeOffset End { get; private set; }
         public int Frames { get; private set; }
+        public List<WindowsDiskActivity> FileActivity { get; } = [];
         public FileIoTotals Viewer, WindowsSystem, WindowsSystemWithoutPath;
         private double deviceMiB;
         public double DeviceMbPerSecond => deviceMiB * 1.048576 / (End - Start).TotalSeconds;
 
         public void Record(DateTimeOffset end, FileIoTotals viewer, FileIoTotals system, FileIoTotals systemWithoutPath,
-            double measuredDeviceMiB)
+            double measuredDeviceMiB, WindowsDiskActivity activity)
         {
             End = end;
             Frames++;
@@ -203,6 +230,7 @@ internal static class WindowsDiskConformance
             WindowsSystem.Add(system);
             WindowsSystemWithoutPath.Add(systemWithoutPath);
             deviceMiB += measuredDeviceMiB;
+            if (FileActivity.Count == 0 || FileActivity[^1].Start < activity.Start) FileActivity.Add(activity);
         }
     }
 }

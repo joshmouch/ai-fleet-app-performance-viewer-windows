@@ -13,6 +13,28 @@ var raw = new Dictionary<FileIoKey, FileIoTotals>
     [backing] = new() { ReadBytes = 1001, WriteBytes = 2003, Reads = 7, Writes = 19 }
 };
 var time = DateTimeOffset.UtcNow;
+var wholeSecond = new DateTimeOffset(time.UtcTicks / TimeSpan.TicksPerSecond * TimeSpan.TicksPerSecond, TimeSpan.Zero);
+var fileSeconds = new WindowsDiskActivitySamples();
+fileSeconds.Record(wholeSecond.AddMilliseconds(212), 1, new() { ReadBytes = 78_302_208, Reads = 17 });
+fileSeconds.Advance(wholeSecond.AddSeconds(1));
+Check(fileSeconds.Read(wholeSecond.AddSeconds(3))?.Start < wholeSecond,
+    "the wall clock cannot publish a busy second while trace delivery is still behind");
+fileSeconds.Record(wholeSecond.AddMilliseconds(731), 1, new() { WriteBytes = 222_184_448, Writes = 113 });
+fileSeconds.Record(wholeSecond.AddMilliseconds(800), 0, new() { WriteBytes = 300_000_000, Writes = 24 });
+fileSeconds.Record(wholeSecond.AddSeconds(1), 2, new() { WriteBytes = 83, Writes = 1 });
+fileSeconds.Advance(wholeSecond.AddMilliseconds(2050));
+var activity = fileSeconds.Read(wholeSecond.AddMilliseconds(2411));
+Check(activity != null && activity.Start == wholeSecond && activity.End == wholeSecond.AddSeconds(1) &&
+    activity.BytesPerSecond == 300_486_656 && activity.MegabytesPerSecond == 300.486656 &&
+    activity.Totals.Reads == 17 && activity.Totals.Writes == 113,
+    "Resource Monitor's 300,486,656 B/s example uses one completed second of file-backed transfers and decimal MB/s");
+fileSeconds.Record(wholeSecond.AddSeconds(8), 1, new() { ReadBytes = 12, Reads = 1 });
+fileSeconds.Record(wholeSecond.AddMilliseconds(999), 1, new() { ReadBytes = 34, Reads = 1 });
+fileSeconds.Advance(wholeSecond.AddSeconds(10));
+Check(fileSeconds.Read(wholeSecond.AddSeconds(10))?.BytesPerSecond == 12 &&
+    fileSeconds.Read(wholeSecond.AddSeconds(9))?.BytesPerSecond == 0 &&
+    fileSeconds.Read(wholeSecond.AddSeconds(20)) == null,
+    "an expired or late completion cannot overwrite a newer second, and an idle second has zero bytes");
 var host = "fixture-windows";
 var window = new PerformanceWindow(PerformanceWindow.CurrentSchema, host, time.AddDays(-1), Guid.NewGuid(),
     1, time, new CpuProcessSample(8, 10, [new(12, "old", .1, Started: 4), new(12, "new", .3, Started: 99)]),
@@ -21,6 +43,9 @@ var window = new PerformanceWindow(PerformanceWindow.CurrentSchema, host, time.A
 var encoded = window.Encode();
 var decoded = PerformanceWindow.Decode(encoded);
 Check(decoded.Resources == null, "older sample windows may omit resource measurements");
+Check(decoded.DiskPaths.FileActivity == null &&
+    PerformanceWindow.Decode((window with { DiskPaths = window.DiskPaths with { FileActivity = activity } }).Encode()).DiskPaths.FileActivity == activity,
+    "the optional header metric round-trips the timestamp and directional counts without breaking older frames");
 var measuredWindow = window with
 {
     Resources = new(

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Diagnostics.Tracing;
 using System.Drawing;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -87,6 +88,15 @@ internal sealed record VirtualDiskIo(int DiskNumber, string Path, FileIoTotals T
 
 internal sealed class VolumeFileIo : IDisposable
 {
+    [EventSource(Name = "AI-Fleet-PerformanceViewer-DiskCapture")]
+    private sealed class CaptureClock : EventSource
+    {
+        internal static readonly CaptureClock Log = new();
+
+        [Event(1)]
+        public void Heartbeat() => WriteEvent(1);
+    }
+
     private const string SessionPrefix = "CpuTimelines-FileIo-";
     private static readonly Guid FileInfoProvider = new("a319d300-015c-48be-acdb-47746e154751");
     private static readonly Guid DiskProvider = new("c7bde69a-e1e0-4177-b6ef-283ad1525271");
@@ -104,6 +114,7 @@ internal sealed class VolumeFileIo : IDisposable
     private readonly object samples = new();
     private readonly Queue<Bucket> buckets = new();
     private readonly bool frameIntervals;
+    private readonly WindowsDiskActivitySamples fileActivity = new();
     private Bucket currentBucket;
     private long previousFrame;
     private readonly Dictionary<int, string> processes = new();
@@ -127,7 +138,8 @@ internal sealed class VolumeFileIo : IDisposable
     private volatile bool disposed;
     private TraceEventSession session;
     private volatile string status = "Starting Windows file I/O trace...";
-    private volatile int eventsLost;
+    private int eventsLost;
+    private DateTimeOffset lastTraceLoss;
     private long started;
 
     private sealed record TraceScope(bool Details, int[] VirtualDisks, VolumePathIndex Paths)
@@ -191,7 +203,8 @@ internal sealed class VolumeFileIo : IDisposable
     public sealed record Snapshot(Dictionary<FileIoKey, FileIoTotals> Entries,
         long DiskBytes, long NamedBytes, double Seconds, string Status, int EventsLost,
         long KeylessBytes, long OutsideScopeBytes,
-        DateTimeOffset End, Dictionary<FileIoKey, FileIoTotals> VirtualPaths = null, DiskFileMeasurement[] DiskFiles = null);
+        DateTimeOffset End, Dictionary<FileIoKey, FileIoTotals> VirtualPaths = null, DiskFileMeasurement[] DiskFiles = null,
+        WindowsDiskActivity FileActivity = null);
     public sealed record VirtualSnapshot(VirtualDiskIo[] Entries, double Seconds, string Status, int EventsLost);
 
     public VolumeFileIo(bool details, int[] virtualDisks, VolumePathIndex index, bool frameIntervals = false)
@@ -273,6 +286,8 @@ internal sealed class VolumeFileIo : IDisposable
                 }
                 catch (UnauthorizedAccessException) { }
                 catch (Win32Exception) { }
+                if (frameIntervals)
+                    opened.EnableProvider(CaptureClock.Log.Guid);
                 lock (lifecycle)
                 {
                     if (disposed)
@@ -290,6 +305,14 @@ internal sealed class VolumeFileIo : IDisposable
             }
 
             var source = opened.Source;
+            if (frameIntervals)
+                source.Dynamic.All += e =>
+                {
+                    if (e.ProviderGuid != CaptureClock.Log.Guid || (int)e.ID != 1 || e.ProcessID != self.Id)
+                        return;
+                    lock (samples)
+                        fileActivity.Advance(e.TimeStamp.ToUniversalTime());
+                };
             foreach (var process in Process.GetProcesses())
                 using (process)
                 {
@@ -310,14 +333,18 @@ internal sealed class VolumeFileIo : IDisposable
             string rundownOwner = fileInfoAvailable && !manifestDisk ? owner : null;
             queryOpenFiles = manifestDisk;
             if (manifestDisk)
-                source.Dynamic.All += e => RecordManifestEvent(e, source);
+                source.Dynamic.All += RecordManifestEvent;
             else
             {
-                source.Kernel.DiskIORead += e => RecordKernelDisk(e, false, source, rundownOwner);
-                source.Kernel.DiskIOWrite += e => RecordKernelDisk(e, true, source, rundownOwner);
+                source.Kernel.DiskIORead += e => RecordKernelDisk(e, false, rundownOwner);
+                source.Kernel.DiskIOWrite += e => RecordKernelDisk(e, true, rundownOwner);
             }
             System.Threading.Volatile.Write(ref started, Stopwatch.GetTimestamp());
             status = null;
+            // A marker in the completion stream also advances the clock on idle hosts.
+            using var clock = frameIntervals
+                ? new System.Threading.Timer(_ => CaptureClock.Log.Heartbeat(), null, 0, 1000)
+                : null;
             if (!disposed)
                 source.Process();
             if (!disposed)
@@ -510,7 +537,7 @@ internal sealed class VolumeFileIo : IDisposable
             requests[irp] = new DiskRequest(e.ProcessID, e.ThreadID, time, processes.GetValueOrDefault(e.ProcessID));
     }
 
-    private void RecordManifestEvent(TraceEvent e, ETWTraceEventSource source)
+    private void RecordManifestEvent(TraceEvent e)
     {
         int id = (int)e.ID;
         if (e.ProviderGuid == DiskProvider && id is 10 or 11)
@@ -518,7 +545,7 @@ internal sealed class VolumeFileIo : IDisposable
             long bytes = Convert.ToUInt32(e.PayloadByName("TransferSize"));
             int disk = Convert.ToInt32(e.PayloadByName("DiskNumber"));
             double elapsed = Convert.ToUInt64(e.PayloadByName("HighResResponseTime")) * 1000.0 / Stopwatch.Frequency;
-            RecordDisk(e, id == 11, source, null, disk, bytes,
+            RecordDisk(e, id == 11, null, disk, bytes,
                 Convert.ToUInt64(e.PayloadByName("FileObject")), Convert.ToUInt64(e.PayloadByName("IORequestPacket")), elapsed);
         }
         else if (e.ProviderGuid == FileProvider)
@@ -564,10 +591,10 @@ internal sealed class VolumeFileIo : IDisposable
         }
     }
 
-    private void RecordKernelDisk(DiskIOTraceData e, bool write, ETWTraceEventSource source, string rundownOwner) =>
-        RecordDisk(e, write, source, rundownOwner, e.DiskNumber, e.TransferSize, e.FileKey, e.Irp, e.ElapsedTimeMSec);
+    private void RecordKernelDisk(DiskIOTraceData e, bool write, string rundownOwner) =>
+        RecordDisk(e, write, rundownOwner, e.DiskNumber, e.TransferSize, e.FileKey, e.Irp, e.ElapsedTimeMSec);
 
-    private void RecordDisk(TraceEvent e, bool write, ETWTraceEventSource source, string rundownOwner,
+    private void RecordDisk(TraceEvent e, bool write, string rundownOwner,
         int disk, long bytes, ulong fileKey, ulong irp, double elapsed)
     {
         if (disposed)
@@ -632,7 +659,6 @@ internal sealed class VolumeFileIo : IDisposable
             if (!frameIntervals) Trim(now);
             if (currentBucket == null || !frameIntervals && currentBucket.Second != second)
             {
-                eventsLost = source.EventsLost;
                 currentBucket = new Bucket(second);
                 buckets.Enqueue(currentBucket);
             }
@@ -641,6 +667,8 @@ internal sealed class VolumeFileIo : IDisposable
                 FileIoTotals.AddTo(bucket.VirtualDisks, (disk, virtualPath), count);
             if (!detail)
                 return;
+            if (frameIntervals && fileKey != 0)
+                fileActivity.Record(e.TimeStamp.ToUniversalTime(), fileKey, count);
             var key = new FileIoKey(pid, process, "");
             FileIoTotals.AddTo(bucket.Processes, (disk, key), count);
             if (file == null)
@@ -679,6 +707,8 @@ internal sealed class VolumeFileIo : IDisposable
         double seconds;
         DateTimeOffset end;
         VolumePathIndex pathIndex;
+        WindowsDiskActivity recent = null;
+        int loss = ReadEventsLost();
         lock (samples)
         {
             pathIndex = scope.Paths;
@@ -687,6 +717,11 @@ internal sealed class VolumeFileIo : IDisposable
             long now = timestamp / Stopwatch.Frequency;
             long traceStart = System.Threading.Volatile.Read(ref started);
             long start = traceStart == 0 ? 0 : Math.Max(traceStart, detailStarted);
+            if (frameIntervals && includeDiskFiles && disk == null && diskScope == null && virtualDisk == null &&
+                scope.Details && start != 0 && fileActivity.Read(end) is { } candidate &&
+                candidate.Start >= end - Stopwatch.GetElapsedTime(start, timestamp) &&
+                candidate.Start >= lastTraceLoss)
+                recent = candidate;
             long bucketEdge = (now - WindowSeconds) / BucketSeconds * BucketSeconds;
             long floor = Math.Max(start, frameIntervals ? previousFrame : bucketEdge * Stopwatch.Frequency);
             seconds = start == 0 ? 0 : Math.Max(0, Stopwatch.GetElapsedTime(floor, timestamp).TotalSeconds);
@@ -770,8 +805,8 @@ internal sealed class VolumeFileIo : IDisposable
         }
         if (pending != null) fileNameQueries.Resolve(pending);
         return new Snapshot(byPath ? entries : processTotals, diskBytes, namedBytes, seconds, status,
-            eventsLost, keyless, outsideScope, end, virtualPaths, diskFiles?.Where(pair => pair.Value.Operations > 0)
-                .Select(pair => new DiskFileMeasurement(pair.Key.Disk, pair.Key.File, pair.Value)).ToArray());
+            loss, keyless, outsideScope, end, virtualPaths, diskFiles?.Where(pair => pair.Value.Operations > 0)
+                .Select(pair => new DiskFileMeasurement(pair.Key.Disk, pair.Key.File, pair.Value)).ToArray(), recent);
     }
 
     private string VirtualPath(string path) => VmDiskIo.Normalize(scope.Paths.Resolve(path, null) ?? path);
@@ -803,7 +838,20 @@ internal sealed class VolumeFileIo : IDisposable
                     }
         }
         return new VirtualSnapshot(entries.Select(entry => new VirtualDiskIo(entry.Key.Disk, entry.Key.Path, entry.Value)).ToArray(),
-            seconds, status, eventsLost);
+            seconds, status, ReadEventsLost());
+    }
+
+    private int ReadEventsLost()
+    {
+        lock (lifecycle)
+        {
+            if (session?.EventsLost is int loss && loss > eventsLost)
+            {
+                eventsLost = loss;
+                lastTraceLoss = DateTimeOffset.UtcNow;
+            }
+            return eventsLost;
+        }
     }
 
     public void Dispose()

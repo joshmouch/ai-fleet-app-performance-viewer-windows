@@ -73,7 +73,8 @@ internal static class WindowsSampleStream
                 var paths = capture.Read(true, disk, null, false, includeDiskFiles: collectResources);
                 var pathWindow = new DiskPathWindow(paths.End, paths.Seconds, disk, paths.Status, paths.EventsLost,
                     paths.DiskBytes, paths.NamedBytes, paths.KeylessBytes,
-                    paths.Entries.Select(pair => new MeasuredFile(pair.Key, pair.Value)).ToArray());
+                    paths.Entries.Select(pair => new MeasuredFile(pair.Key, pair.Value)).ToArray(),
+                    FileActivity: paths.FileActivity);
                 var frame = new PerformanceWindow(PerformanceWindow.CurrentSchema, Environment.MachineName, boot,
                     captureId, sequence, cpu.End.Value, cpu, pathWindow,
                     guestSamples == null ? null : await guestSamples.Read(paths, duration),

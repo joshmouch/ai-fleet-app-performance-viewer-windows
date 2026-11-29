@@ -2,9 +2,15 @@
 @using Microsoft.AspNetCore.Components.Web
 
 <div class="resource-chart @(Compact ? "resource-chart-compact" : "")" title="@MeasurementHint">
-    @if (MetricsVisible && (Current.Length > 0 || HostIoShare != null))
+    @if (MetricsVisible && (Current.Length > 0 || HostIoShare != null || FileActivity != null))
     {
         <dl class="resource-metrics">
+            @if (FileActivity is { } activity)
+            {
+                <div title="@FileActivityHint(activity)">
+                    <dt>Disk Activity (1 s)</dt><dd>@FormatRate(activity.MegabytesPerSecond) MB/s</dd>
+                </div>
+            }
             @foreach (var metric in Current)
             {
                 <div class="@metric.Class" title="@metric.Hint"><dt>
@@ -87,6 +93,7 @@
     [Parameter] public bool Metrics { get; set; } = true;
     [Parameter] public bool Stored { get; set; }
     [Parameter] public DiskIoBreakdown? Breakdown { get; set; }
+    [Parameter] public WindowsDiskActivity? FileActivity { get; set; }
     [Parameter] public IReadOnlyList<ResourcePoint> History { get; set; } = [];
 
     private bool HideGraph, HideMetrics;
@@ -119,7 +126,10 @@
         ResourceKind.GuestCpuDistribution => DistroCpuMetrics,
         _ => [CpuMetrics[0]]
     };
-    private bool HasMetrics => Current.Length > 0 || HostIoShare != null || Breakdown.HasValue;
+    private bool HasMetrics => Current.Length > 0 || HostIoShare != null || Breakdown.HasValue || FileActivity != null;
+    private static string FileActivityHint(WindowsDiskActivity activity) =>
+        $"Host-wide file-backed disk completions from {activity.Start.ToLocalTime():HH:mm:ss} to {activity.End.ToLocalTime():HH:mm:ss}. "
+        + $"Read {activity.Totals.ReadBytes:N0} B/s and write {activity.Totals.WriteBytes:N0} B/s. Total {activity.BytesPerSecond:N0} B/s.";
     private string? HostIoShare => Disk && Node.Kind is not (ResourceKind.System or ResourceKind.Host) && Node.HostShare is double share
         ? FormatShare(share) : null;
     private static string FormatShare(double share) => share is > 0 and < .0001 ? $"<{.0001:P2}" : $"{share:P2}";

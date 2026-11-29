@@ -17,7 +17,8 @@
             var diskCoverage = ReadDiskCoverage();
             <ResourceCard @key="scope.Id" Node="scope" Disk="Disk" Overview="true" Stored="Archive.Active" SelectedId="@selected"
                 VisibleChildren="ReadChildren" ReadHistory="ReadHistory" ReadDetails="ReadDetails"
-                EmptyCards="@EmptyCards" Breakdown="@ReadBreakdown()" OverviewContext="@diskCoverage.Label" OverviewContextHint="@diskCoverage.Hint"
+                EmptyCards="@EmptyCards" Breakdown="@ReadBreakdown()" FileActivity="@ReadFileActivity()"
+                OverviewContext="@diskCoverage.Label" OverviewContextHint="@diskCoverage.Hint"
                 BandPercent="@Math.Clamp(Preferences.Band ?? 0, 0, 100)" Selection="Select" Scope="ChangeScope"
                 SortChanged="ChangeSort"
                 PaneOpen="@(!closedPanes.Contains(scope.Id))" OpenPane="OpenPane" ClosePane="ClosePane">
@@ -325,6 +326,13 @@
 
         var label = $"{included} of {measured} disk instances · {excludedMiB:N1} MiB/s on excluded counters";
         return (label, $"The default includes mounted disks and Storage Spaces virtual disks. {overlap}");
+    }
+
+    private WindowsDiskActivity? ReadFileActivity()
+    {
+        if (!Disk || Archive.Active || scope.Kind is not (ResourceKind.System or ResourceKind.Host)) return null;
+        var frames = FramesFor(scope).Take(2).ToArray();
+        return frames.Length == 1 ? frames[0].DiskPaths.FileActivity : null;
     }
 
     private DiskIoBreakdown? ReadBreakdown()
