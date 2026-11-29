@@ -32,6 +32,17 @@ public static class DiskPathHierarchy
 public sealed record DiskPathMeasurement(string Host, string Environment, FileIoKey File,
     DiskGuestRate? Physical, DiskGuestRate? Guest)
 {
+    public static DiskGuestRate? Average(IEnumerable<(DiskGuestRate? Rate, double Seconds)> samples, double windowSeconds)
+    {
+        if (windowSeconds <= 0) return null;
+        DiskGuestRate? weighted = null;
+        foreach (var (rate, seconds) in samples)
+            if (rate is { } value && seconds > 0)
+                weighted = weighted.GetValueOrDefault() + new DiskGuestRate(
+                    value.Read * seconds / windowSeconds, value.Write * seconds / windowSeconds, value.Reads, value.Writes);
+        return weighted;
+    }
+
     public static (DiskGuestRate? Physical, DiskGuestRate? Guest) Sum(IEnumerable<DiskPathMeasurement> files)
     {
         DiskGuestRate? physical = null, guest = null;

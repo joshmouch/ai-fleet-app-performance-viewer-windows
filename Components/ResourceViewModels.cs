@@ -21,7 +21,8 @@ public sealed record ResourceDetailMetric(string Key, string Label, string Forma
     }
 }
 
-public sealed record ResourceDetailRow(string[] Labels, double?[] Values, double Weight = 0, string? Host = null, string? Guest = null);
+public sealed record ResourceDetailRow(string[] Labels, double?[] Values, double Weight = 0, string? Host = null, string? Guest = null,
+    double?[]? Peaks = null);
 public sealed record ResourceDetailBand(int? Start, ResourceDetailRow[] Rows)
 {
     public double Weight => Rows.Sum(row => row.Weight);
@@ -88,17 +89,26 @@ public sealed record ResourceDetailTable(ResourceDetailMetric[] Metrics, Resourc
 
     public static ResourceDetailTable Rank(ResourceDetailMetric[] metrics, IEnumerable<(bool Eligible, ResourceDetailRow Row)> rows,
         string sort, int limit, string? note = null, string? summary = null, bool paths = false)
-        => Rank(metrics, rows, (row, column) => row.Values[column], row => row, sort, limit, note, summary, paths);
+        => Rank(metrics, rows, (row, column) => row.Values[column], row => row, sort, limit, note, summary, paths,
+            (row, column) => row.Peaks?[column]);
 
     public static ResourceDetailTable Rank<TRow>(ResourceDetailMetric[] metrics, IEnumerable<(bool Eligible, TRow Row)> rows,
         Func<TRow, int, double?> value, Func<TRow, ResourceDetailRow> display, string sort, int limit,
-        string? note = null, string? summary = null, bool paths = false)
+        string? note = null, string? summary = null, bool paths = false, Func<TRow, int, double?>? peak = null)
     {
-        int column = Array.FindIndex(metrics, metric => metric.Key == sort && metric.Sortable);
+        bool byPeak = sort.EndsWith("-peak", StringComparison.Ordinal) && peak != null;
+        var sortKey = byPeak ? sort[..^5] : sort;
+        int column = Array.FindIndex(metrics, metric => metric.Key == sortKey && metric.Sortable);
         if (column < 0) column = Array.FindIndex(metrics, metric => metric.Sortable);
         var weighted = rows.Select(entry =>
-            (entry.Eligible, entry.Row, Weight: value(entry.Row, column).GetValueOrDefault())).ToArray();
+            (entry.Eligible, entry.Row, Weight: (byPeak ? peak!(entry.Row, column) : value(entry.Row, column)).GetValueOrDefault())).ToArray();
         var metric = metrics[column];
+        if (byPeak)
+        {
+            var ranked = weighted.Where(entry => entry.Eligible).OrderByDescending(entry => entry.Weight)
+                .Take(Math.Clamp(limit, 1, 100)).Select(entry => display(entry.Row)).ToArray();
+            return new(metrics, ranked, Note: note, Summary: summary, Paths: paths, SortedBy: metric.Key + "-peak");
+        }
         var bandIssue = metric.Denominator != null && !metric.CanAdd(weighted.Select(entry => display(entry.Row)), column)
             ? $"Bands for {metric.Label} require {metric.RequiredScope}."
             : weighted.Any(entry => entry.Weight < 0) ? $"Bands unavailable for negative {metric.Label} values." : null;

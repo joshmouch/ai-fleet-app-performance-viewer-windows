@@ -16,8 +16,8 @@
             if (Disk) { BuildDiskCards(scope); }
             var diskCoverage = ReadDiskCoverage();
             <ResourceCard @key="scope.Id" Node="scope" Disk="Disk" Overview="true" Stored="Archive.Active" SelectedId="@selected"
-                VisibleChildren="ReadChildren" ReadHistory="ReadHistory" ReadDetails="ReadDetails"
-                EmptyCards="@EmptyCards" Breakdown="@ReadBreakdown()" Values="Preferences.ChartValues"
+                VisibleChildren="ReadChildren" ReadHistory="ReadHistory" ReadParts="ReadParts" ReadDetails="ReadDetails"
+                EmptyCards="@EmptyCards" Breakdown="@ReadBreakdown()" BreakdownParts="@ReadBreakdownParts()" Values="Preferences.SampleValues"
                 OverviewContext="@diskCoverage.Label" OverviewContextHint="@diskCoverage.Hint"
                 BandPercent="@Math.Clamp(Preferences.Band ?? 0, 0, 100)" Selection="Select" Scope="ChangeScope"
                 SortChanged="ChangeSort"
@@ -49,7 +49,20 @@
     [Parameter, EditorRequired] public ResourceScope SharedScope { get; set; } = default!;
     [Parameter] public EventCallback<ResourceScope> SharedScopeChanged { get; set; }
 
-    private string Sort => Disk ? Preferences.DiskSort : Preferences.CpuSort;
+    private string Sort
+    {
+        get
+        {
+            var saved = Disk ? Preferences.DiskSort : Preferences.CpuSort;
+            var peak = saved.EndsWith("-peak", StringComparison.Ordinal);
+            return Preferences.SampleValues switch
+            {
+                SampleValueMode.Average when peak => saved[..^5],
+                SampleValueMode.Peak when !peak => saved + "-peak",
+                _ => saved
+            };
+        }
+    }
     private Task ChangeSort(string sort)
     {
         if (Disk) Preferences.DiskSort = sort;
@@ -69,6 +82,7 @@
     private bool wasArchived;
     private readonly HashSet<string> closedPanes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, List<ResourcePoint>> points = new(StringComparer.Ordinal);
+    private Dictionary<string, ResourceNode[]> partsByNode = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ResourceCardEntry[]> diskCards = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DiskProjection> diskProjections = new(StringComparer.Ordinal);
     private DiskProjectionInput? projectionInput;
@@ -151,6 +165,7 @@
         Notice = ReadNotice(frames.Length > 0);
         root = ResourceTree.Build(Disk, frames, Preferences.IncludesGuest, Preferences.AllDisks, Preferences.DiskLayout,
             Preferences.ShowLogicalProcessors, new(Preferences.MinFolderPercent, Filter, folderScope));
+        partsByNode = Archive.Active ? new(StringComparer.Ordinal) : ReadPartNodes(frames);
         if (Disk && Archive.Active)
         {
             var stored = Archive.Window;
@@ -170,25 +185,35 @@
         }
         if (selected != null && !nodes.ContainsKey(selected)) selected = null;
         if (Archive.Active || frames.Length == 0) return;
-        var timingByHost = frames.ToDictionary(frame => frame.Host,
-            frame => (At: Disk ? frame.DiskPaths.End : frame.CpuEnd,
-                Seconds: Disk && frame.DiskPaths.Seconds > 0 ? frame.DiskPaths.Seconds : frame.Cpu.Seconds),
+        var timingByHost = frames.ToDictionary(frame => frame.Host, frame => Disk ? frame.DiskPaths.End : frame.CpuEnd,
             StringComparer.OrdinalIgnoreCase);
-        var combinedTiming = (At: timingByHost.Values.Max(sample => sample.At), Seconds: timingByHost.Values.Max(sample => sample.Seconds));
+        var latest = timingByHost.Values.Max();
         foreach (var node in nodes.Values)
-        {
-            var timing = node.Host != null ? timingByHost.GetValueOrDefault(node.Host, combinedTiming) : combinedTiming;
-            TrackPoint(node, timing.At, node.MeasuredSeconds ?? timing.Seconds);
-        }
+            TrackPoint(node, node.Host != null ? timingByHost.GetValueOrDefault(node.Host, latest) : latest);
         foreach (var key in points.Keys.Where(key => !nodes.ContainsKey(key)).ToArray())
             points.Remove(key);
     }
-    private void TrackPoint(ResourceNode node, DateTimeOffset latest, double seconds)
+    private Dictionary<string, ResourceNode[]> ReadPartNodes(PerformanceWindow[] frames)
+    {
+        if (Preferences.SampleValues == SampleValueMode.Average) return new(StringComparer.Ordinal);
+        return frames.SelectMany(frame => (frame.Parts ?? []).Select((part, index) => (part, index)))
+            .GroupBy(part => part.index)
+            .SelectMany(parts =>
+            {
+                var sources = parts.Select(part => part.part).ToArray();
+                var tree = ResourceTree.Build(Disk, sources, Preferences.IncludesGuest, Preferences.AllDisks,
+                    Preferences.DiskLayout, Preferences.ShowLogicalProcessors, new(Preferences.MinFolderPercent, Filter, folderScope));
+                return ResourceTree.Walk(tree).Where(node => node.Kind != ResourceKind.System || sources.Length == frames.Length);
+            })
+            .GroupBy(node => node.Id, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.Ordinal);
+    }
+    private void TrackPoint(ResourceNode node, DateTimeOffset latest)
     {
         var at = node.MeasuredAt ?? latest;
         if (!points.TryGetValue(node.Id, out var samples)) points.Add(node.Id, samples = []);
         if (samples.Count > 0 && samples[^1].At > at) samples.Clear();
-        var point = new ResourcePoint(at, node.Reading, seconds);
+        var point = new ResourcePoint(at, node.Reading);
         if (samples.Count > 0 && samples[^1].At == at) samples[^1] = point;
         else
         {
@@ -284,6 +309,7 @@
     }
 
     private IReadOnlyList<ResourcePoint> ReadHistory(string id) => Archive.Active ? [] : points.GetValueOrDefault(id) ?? [];
+    private ResourceNode[] ReadParts(string id) => partsByNode.GetValueOrDefault(id) ?? [];
     private static bool Matches(string? text, string filter) => filter.Length == 0 ||
         text?.Contains(filter, StringComparison.OrdinalIgnoreCase) == true;
     private bool Matches(string? text) => Matches(text, Filter);
@@ -302,43 +328,86 @@
             return new(metrics, [], Note: "Process CPU is measured across the host. Per-processor attribution is unavailable.");
         var frames = FramesFor(node).ToArray();
         bool guests = node.Id.EndsWith("/guests", StringComparison.Ordinal);
-        var rows = frames.SelectMany(frame => GuestProjection.CpuRows(frame, target => Preferences.IncludesGuest(frame.Host, target))
+        IEnumerable<RankedCpuProcess> Processes(PerformanceWindow frame) =>
+            GuestProjection.CpuRows(frame, target => Preferences.IncludesGuest(frame.Host, target))
             .Where(row => (node.Machine == null || row.Machine == node.Machine) &&
                 (node.Target == null || row.Target == node.Target) &&
-                (!guests || row.Target != null && Preferences.IncludesGuest(frame.Host, row.Target)))
-            .Select(row => (Eligible: Matches(row.Row.Process) || Matches(row.Machine), Row: new ResourceDetailRow(
-                ResourceDetailTable.Identity(row.Row.Process, row.Row.Pid, row.Machine),
-                [row.HostPercent, 100 * row.Row.GuestCpuShare], Host: frame.Host, Guest: row.Machine))));
+                (!guests || row.Target != null && Preferences.IncludesGuest(frame.Host, row.Target)));
+        var rows = frames.SelectMany(frame =>
+        {
+            bool hasParts = frame.Parts is { Length: > 0 };
+            var parts = hasParts ? frame.Parts! : [frame];
+            var seconds = parts.Sum(part => part.Cpu.Seconds);
+            return parts.SelectMany(part => Processes(part).Select(row => (row, part.Cpu.Seconds)))
+                .GroupBy(item => (item.row.Machine, item.row.Row.Pid, item.row.Row.Started, item.row.Row.Process, item.row.Target))
+                .Select(observations =>
+                {
+                    var item = observations.Key;
+                    var hostRates = observations.Select(part => (part.row.HostPercent, part.Seconds));
+                    var guestRates = observations.Select(part => (Rate: 100 * part.row.Row.GuestCpuShare, part.Seconds));
+                    return (Eligible: Matches(item.Process) || Matches(item.Machine), Row: new ResourceDetailRow(
+                        ResourceDetailTable.Identity(item.Process, item.Pid, item.Machine),
+                        [SampleStatistics.Average(hostRates, seconds), SampleStatistics.Average(guestRates)],
+                        Host: frame.Host, Guest: item.Machine,
+                        Peaks: hasParts ? [SampleStatistics.Peak(hostRates.Select(part => part.HostPercent)),
+                            SampleStatistics.Peak(guestRates.Select(part => part.Rate))] : null));
+                });
+        });
         string? summary = frames.Length == 1 && node.Machine == null ? CpuCoverageSummary(frames[0], node, guests) : null;
         return ResourceDetailTable.Rank(metrics, rows, Sort, Preferences.MaxRows, summary: summary);
     }
 
     private string? CpuCoverageSummary(PerformanceWindow frame, ResourceNode node, bool guests)
     {
-        if (frame.Guests?.Cpu?.Sample is not { } cluster) return null;
+        var average = ReadCpuCoverage(frame, node, guests);
+        var observations = (frame.Parts ?? []).Select(part => ReadCpuCoverage(part, node, guests)).ToArray();
+        var peakAttributed = SampleStatistics.Peak(observations.Select(part => part.Attributed));
+        var peakUnassigned = SampleStatistics.Peak(observations.Select(part => part.Unassigned));
+        var averageLabel = Preferences.SampleValues != SampleValueMode.Peak &&
+            average.Attributed.HasValue && average.Unassigned.HasValue
+            ? $"Guest processes avg {Format(average.Attributed)}% · Unattributed avg {Format(average.Unassigned)}%" : null;
+        var peakLabel = Preferences.SampleValues != SampleValueMode.Average && peakAttributed.HasValue && peakUnassigned.HasValue
+            ? $"Guest processes peak {Format(peakAttributed)}% · Unattributed peak {Format(peakUnassigned)}%" : null;
+        var label = string.Join(" · ", new[] { averageLabel, peakLabel }.OfType<string>());
+        return label.Length == 0 ? null : label + " of host CPU";
+    }
+
+    private (double? Attributed, double? Unassigned) ReadCpuCoverage(PerformanceWindow frame, ResourceNode node, bool guests)
+    {
+        if (frame.Guests?.Cpu?.Sample is not { } cluster) return default;
         bool guestScope = guests || node.Target != null;
         var coverage = cluster.Coverage.Where(guest => guest.HostCores.HasValue &&
             Preferences.IncludesGuest(frame.Host, guest.Machine) && (node.Target == null || node.Target == guest.Machine) &&
             (guestScope || GuestProjection.HasAttribution(guest))).ToArray();
-        if (coverage.Length == 0) return null;
+        if (coverage.Length == 0) return default;
         var attributed = GuestProjection.HostPercent(cluster.Host, coverage.Sum(guest => guest.AttributedCores));
         var unassigned = GuestProjection.HostPercent(cluster.Host,
             coverage.Sum(guest => Math.Max(0, guest.HostCores!.Value - guest.AttributedCores)));
-        return attributed.HasValue && unassigned.HasValue
-            ? $"Guest processes {Format(attributed)}% · Unattributed {Format(unassigned)}% of host CPU" : null;
+        return (attributed, unassigned);
     }
 
     private (string? Label, string? Hint) ReadDiskCoverage()
     {
         if (!Disk || Archive.Active || scope.Kind is not (ResourceKind.System or ResourceKind.Host)) return default;
-        var (included, measured, excludedMiB) = ResourceDiskScope.DeviceCoverage(FramesFor(scope), Preferences.AllDisks);
+        var frames = FramesFor(scope).ToArray();
+        var (included, measured, excludedMiB) = ResourceDiskScope.DeviceCoverage(frames, Preferences.AllDisks);
         if (measured == 0) return default;
 
         const string overlap = "Storage Spaces volumes and their backing drives can report the same transfers.";
         if (included == measured)
             return ($"All {measured} measured disk instances", overlap);
 
-        var label = $"{included} of {measured} disk instances · {excludedMiB:N1} MiB/s on excluded counters";
+        var rates = new List<string>();
+        if (Preferences.SampleValues != SampleValueMode.Peak) rates.Add($"avg {excludedMiB:N1}");
+        if (Preferences.SampleValues != SampleValueMode.Average)
+        {
+            var peak = SampleStatistics.Peak(frames.SelectMany(frame => (frame.Parts ?? []).Select((part, index) => (part, index)))
+                .GroupBy(part => part.index).Where(parts => parts.Count() == frames.Length).Select(parts =>
+                    (double?)ResourceDiskScope.DeviceCoverage(parts.Select(item => item.part), Preferences.AllDisks).ExcludedMiB));
+            if (peak.HasValue) rates.Add($"peak {peak.Value:N1}");
+        }
+        var rateLabel = rates.Count == 0 ? "" : $" · {string.Join(" / ", rates)} MiB/s on excluded counters";
+        var label = $"{included} of {measured} disk instances{rateLabel}";
         return (label, $"The default includes mounted disks and Storage Spaces virtual disks. {overlap}");
     }
 
@@ -359,17 +428,34 @@
         return combined;
     }
 
+    private DiskIoBreakdown[] ReadBreakdownParts()
+    {
+        if (Archive.Active || !Disk || Preferences.SampleValues == SampleValueMode.Average ||
+            scope.Kind is not (ResourceKind.System or ResourceKind.Host or ResourceKind.Disk))
+            return [];
+        return FramesFor(scope).SelectMany(frame => (frame.Parts ?? []).Select((part, index) => (part, index)))
+            .GroupBy(part => part.index).Select(parts => parts
+                .Select(part => ResourceDiskScope.Breakdown(part.part, scope.Disk, Preferences.AllDisks))
+                .OfType<DiskIoBreakdown>().Aggregate(default(DiskIoBreakdown?), (sum, value) => sum.GetValueOrDefault() + value))
+            .OfType<DiskIoBreakdown>().ToArray();
+    }
+
     private async Task<ResourceDetailTable> ReadDisk(ResourceNode node, bool paths)
     {
         bool guestOnly = node.Kind == ResourceKind.GuestDevice || Archive.Active && Archive.Window?.Layer == "guest-logical";
         var metrics = ResourceDetailTable.DiskMetrics(guestOnly);
-        var sort = guestOnly && Sort == "impact" ? "guest" : Sort;
+        var sort = Sort;
+        if (guestOnly && sort is "impact" or "impact-peak") sort = "guest" + sort["impact".Length..];
         var limit = Preferences.MaxRows;
         var filter = Filter;
         var frames = FramesFor(node).ToArray();
         var note = Archive.Active ? null : string.Join(" · ", frames
             .Select(frame => frame.DiskPaths.Status).OfType<string>().Where(status => !string.IsNullOrWhiteSpace(status)).Distinct());
-        var files = await ReadDiskProjection(node, paths).ConfigureAwait(false);
+        var projection = ReadDiskProjection(node);
+        var files = await projection.Read(paths).ConfigureAwait(false);
+        var parts = Preferences.SampleValues == SampleValueMode.Average ? null : await projection.ReadPeaks(paths).ConfigureAwait(false);
+        double? Peak(DiskPathMeasurement file, int column) =>
+            SampleStatistics.Peak(parts?.ByFile[(file.Host, file.Environment, file.File)].Select(part => DiskValue(part, column, guestOnly)) ?? []);
         bool Eligible(DiskPathMeasurement row) => Matches(row.File.Process, filter) ||
             Matches(row.File.Path, filter) || Matches(row.Environment, filter);
         var rows = files.Select(file => (Eligible: Eligible(file), Row: file)).ToArray();
@@ -377,14 +463,21 @@
         var table = ResourceDetailTable.Rank(metrics, rows, (row, column) => DiskValue(row, column, guestOnly),
             row => new ResourceDetailRow(ResourceDetailTable.Identity(row.File.Process, row.File.Pid, row.Environment,
                     paths ? row.File : null),
-                Enumerable.Range(0, metrics.Length).Select(column => DiskValue(row, column, guestOnly)).ToArray()),
-            sort, limit, string.IsNullOrEmpty(note) ? null : note, paths: paths);
+                Enumerable.Range(0, metrics.Length).Select(column => DiskValue(row, column, guestOnly)).ToArray(),
+                Peaks: Enumerable.Range(0, metrics.Length).Select(column => Peak(row, column)).ToArray()),
+            sort, limit, string.IsNullOrEmpty(note) ? null : note, paths: paths, peak: Peak);
         var seconds = Archive.Window?.DurationSeconds() ?? frames.Select(frame => frame.DiskPaths.Seconds).DefaultIfEmpty().Max();
-        var hostSummary = totals.Physical is { } host ? DiskSummary("Host", host) : null;
-        var guestSummary = totals.Guest is { } guest ? hostSummary == null ? DiskSummary("Guest files", guest)
-            : $"Guest files {Format(guest.Total)} MiB/s" : null;
+        var showAverage = Preferences.SampleValues != SampleValueMode.Peak;
+        var hostSummary = totals.Physical is { } host && showAverage ? DiskSummary("Host avg", host) : null;
+        var guestSummary = totals.Guest is { } guest && showAverage ? hostSummary == null ? DiskSummary("Guest files avg", guest)
+            : $"Guest files avg {Format(guest.Total)} MiB/s" : null;
+        var partTotals = parts?.Parts.Select(part => DiskPathMeasurement.Sum(part.Where(Eligible))).ToArray() ?? [];
+        var hostPeak = SampleStatistics.Peak(partTotals.Select(part => part.Physical?.Total));
+        var guestPeak = SampleStatistics.Peak(partTotals.Select(part => part.Guest?.Total));
         var summary = string.Join(" · ", new[] { seconds > 0 && totals.Physical.HasValue ? $"{seconds:0.#} s sample" : null,
-            hostSummary, guestSummary }.OfType<string>());
+            hostSummary, guestSummary, hostPeak.HasValue ? $"Host peak {Format(hostPeak)} MiB/s" : null,
+            guestPeak.HasValue ? $"Guest files peak {Format(guestPeak)} MiB/s" : null,
+            !showAverage && totals.Physical is { } count ? $"{Count(count.Reads + count.Writes)} total ops" : null }.OfType<string>());
         return table with { Summary = summary.Length == 0 ? null : summary };
     }
 
@@ -406,17 +499,60 @@
 
     private sealed record DiskProjectionInput(SourceWindow[] Sources, PerformanceWindow[] Frames,
         ViewerPreferences Visibility, HistorySelection Archive);
-    private sealed record DiskBatch(string Host, DiskIoRow[] Rows, double? Seconds);
+    private sealed record DiskBatch(string Host, DiskIoRow[] Rows, double? Seconds, int Part = -1, double GuestSeconds = 0);
+    private sealed record DiskPeaks(ILookup<(string, string, FileIoKey), DiskPathMeasurement> ByFile, DiskPathMeasurement[][] Parts);
     private sealed class DiskProjection(Task<DiskBatch[]> batches)
     {
-        private readonly Lazy<Task<DiskPathMeasurement[]>> paths = new(() => GroupBatches(batches, true));
-        private readonly Lazy<Task<DiskPathMeasurement[]>> processes = new(() => GroupBatches(batches, false));
-        public Task<DiskPathMeasurement[]> Read(bool byPath) => byPath ? paths.Value : processes.Value;
-        private static Task<DiskPathMeasurement[]> GroupBatches(Task<DiskBatch[]> batches, bool byPath) =>
-            Task.Run(async () => (await batches).SelectMany(batch => Group(batch, byPath)).ToArray());
+        private sealed record Projection(DiskPathMeasurement[] Average, DiskPeaks Peaks);
+        private readonly Lazy<Task<Projection>> paths = new(() => Project(batches, true));
+        private readonly Lazy<Task<Projection>> processes = new(() => Project(batches, false));
+        public async Task<DiskPathMeasurement[]> Read(bool byPath) =>
+            (await (byPath ? paths.Value : processes.Value)).Average;
+        public async Task<DiskPeaks> ReadPeaks(bool byPath) =>
+            (await (byPath ? paths.Value : processes.Value)).Peaks;
+
+        private static Task<Projection> Project(Task<DiskBatch[]> batch, bool paths) => Task.Run(async () =>
+        {
+            var observations = (await batch).Select(part => (part, Rows: Group(part, paths).ToArray())).ToArray();
+            var blended = observations.Where(item => item.part.Part < 0).SelectMany(item => item.Rows).ToList();
+            var sampled = observations.Where(item => item.part.Part >= 0).GroupBy(item => item.part.Host);
+            var byPart = new Dictionary<int, List<DiskPathMeasurement>>();
+            foreach (var host in sampled)
+            {
+                var observationsByPart = host.GroupBy(item => item.part.Part).Select(items =>
+                {
+                    var rows = items.SelectMany(item => item.Rows).GroupBy(row => (row.Environment, row.File))
+                        .Select(group =>
+                        {
+                            var row = group.First();
+                            var (physical, guest) = DiskPathMeasurement.Sum(group);
+                            return row with { Physical = physical, Guest = guest };
+                        }).ToArray();
+                    if (!byPart.TryGetValue(items.Key, out var stored)) byPart.Add(items.Key, stored = []);
+                    stored.AddRange(rows);
+                    return (PhysicalSeconds: items.Max(item => item.part.Seconds ?? 0),
+                        GuestSeconds: items.Max(item => item.part.Seconds ?? item.part.GuestSeconds), Rows: rows);
+                }).ToArray();
+                var physicalSeconds = observationsByPart.Sum(part => part.PhysicalSeconds);
+                var guestSeconds = observationsByPart.Sum(part => part.GuestSeconds);
+                foreach (var file in observationsByPart.SelectMany(part => part.Rows.Select(row => (row, part.PhysicalSeconds, part.GuestSeconds)))
+                    .GroupBy(item => (item.row.Environment, item.row.File)))
+                {
+                    var row = file.First().row;
+                    blended.Add(row with
+                    {
+                        Physical = DiskPathMeasurement.Average(file.Select(item => (item.row.Physical, item.PhysicalSeconds)), physicalSeconds),
+                        Guest = DiskPathMeasurement.Average(file.Select(item => (item.row.Guest, item.GuestSeconds)), guestSeconds)
+                    });
+                }
+            }
+            var samples = byPart.Values.Select(rows => rows.ToArray()).ToArray();
+            return new Projection(blended.ToArray(),
+                new DiskPeaks(samples.SelectMany(part => part).ToLookup(row => (row.Host, row.Environment, row.File)), samples));
+        });
     }
 
-    private Task<DiskPathMeasurement[]> ReadDiskProjection(ResourceNode node, bool paths)
+    private DiskProjection ReadDiskProjection(ResourceNode node)
     {
         if (projectionInput is not { } input || !ReferenceEquals(input.Sources, Sources) || input.Archive != Archive ||
             input.Visibility.Host != Preferences.Host || input.Visibility.AllDisks != Preferences.AllDisks ||
@@ -438,7 +574,7 @@
             projection = new(Task.Run(() => ReadDiskBatches(snapshot, node).ToArray()));
             diskProjections.Add(node.Id, projection);
         }
-        return projection.Read(paths);
+        return projection;
     }
 
     private static IEnumerable<DiskBatch> ReadDiskBatches(DiskProjectionInput input, ResourceNode node)
@@ -461,19 +597,22 @@
             }
             yield break;
         }
-        foreach (var frame in input.Frames.Where(frame => node.Host == null ||
-            string.Equals(frame.Host, node.Host, StringComparison.OrdinalIgnoreCase)))
+        var frames = input.Frames.Where(frame => node.Host == null ||
+            string.Equals(frame.Host, node.Host, StringComparison.OrdinalIgnoreCase));
+        var selected = frames.SelectMany(frame => frame.Parts is { Length: > 0 } parts ?
+            parts.Select((part, index) => (Frame: part, Index: index)) : [(Frame: frame, Index: -1)]);
+        foreach (var (frame, part) in selected)
         {
             if (node.Kind == ResourceKind.GuestDevice)
             {
                 foreach (var guest in ResourceDiskScope.DeviceWindows(frame, node))
-                    yield return new(frame.Host, GuestFiles(guest).ToArray(), null);
+                    yield return new(frame.Host, GuestFiles(guest).ToArray(), null, part, guest.Seconds);
                 continue;
             }
             if (frame.DiskPaths.Seconds <= 0) continue;
             var entries = ResourceDiskScope.Rows(frame, node, target => input.Visibility.IncludesGuest(frame.Host, target),
                 input.Visibility.AllDisks, input.Visibility.AttributeKernelDiskIo);
-            yield return new(frame.Host, entries, frame.DiskPaths.Seconds);
+            yield return new(frame.Host, entries, frame.DiskPaths.Seconds, part);
         }
         // A standalone guest source has no Windows backing-file identity.
         if (node.Kind is not (ResourceKind.System or ResourceKind.Host)) yield break;

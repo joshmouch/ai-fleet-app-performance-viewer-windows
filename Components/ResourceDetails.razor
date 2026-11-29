@@ -50,18 +50,18 @@
             <table class="@(Paths ? "resource-path-rankings" : null)">
                 <thead><tr>
                     @foreach (string column in labels) { <th scope="col" data-copy-label="@column">@column</th> }
-                    @foreach (var metric in Data.Metrics)
+                    @foreach (var column in Columns)
                     {
-                        bool sorted = Data.SortedBy == metric.Key;
-                        <th scope="col" class="num" data-copy-label="@metric.Label"
-                            aria-sort="@(sorted ? "descending" : null)" title="@metric.Hint">
-                            @if (metric.Sortable)
+                        bool sorted = Data.SortedBy == column.Key;
+                        <th scope="col" class="num" data-copy-label="@column.Label"
+                            aria-sort="@(sorted ? "descending" : null)" title="@column.Hint">
+                            @if (column.Metric.Sortable)
                             {
-                                <button type="button" class="detail-sort" @onclick="() => SortChanged.InvokeAsync(metric.Key)">
-                                    @metric.Label @if (sorted) { <span aria-hidden="true">▼</span> }
+                                <button type="button" class="detail-sort" @onclick="() => SortChanged.InvokeAsync(column.Key)">
+                                    @column.Label @if (sorted) { <span aria-hidden="true">▼</span> }
                                 </button>
                             }
-                            else { @metric.Label }
+                            else { @column.Label }
                         </th>
                     }
                 </tr></thead>
@@ -75,8 +75,8 @@
                                 @start–@(Math.Min(100, start + BandPercent))% start · @ResourceDetailTable.FormatShare(group.Weight / Data.TotalWeight) actual
                             </th>
                             @if (Paths) { <td colspan="@(labels.Length - 2)" aria-hidden="true"></td> }
-                            @for (int column = 0; column < Data.Metrics.Length; column++)
-                            { <td class="num">@Data.Metrics[column].Display(Data.Metrics[column].Subtotal(group.Rows, column))</td> }
+                            @foreach (var column in Columns)
+                            { <td class="num">@(column.Peak ? "—" : column.Metric.Display(column.Metric.Subtotal(group.Rows, column.Index)))</td> }
                         </tr>
                     }
                     @foreach (var row in group.Rows)
@@ -95,8 +95,8 @@
                                     else { @label }
                                 </td>
                             }
-                            @for (int column = 0; column < Data.Metrics.Length; column++)
-                            { <td class="num">@Data.Metrics[column].Display(row.Values[column])</td> }
+                            @foreach (var column in Columns)
+                            { <td class="num">@column.Metric.Display(column.Peak ? row.Peaks?[column.Index] : row.Values[column.Index])</td> }
                         </tr>
                     }
                 }
@@ -112,12 +112,20 @@
     [Parameter, EditorRequired] public Func<ResourceNode, bool, Task<ResourceDetailTable>> Read { get; set; } = default!;
     [Parameter] public bool Disk { get; set; }
     [Parameter] public int BandPercent { get; set; }
+    [Parameter] public SampleValueMode Values { get; set; }
     [Parameter] public EventCallback Close { get; set; }
     [Parameter] public EventCallback<string> SortChanged { get; set; }
     private bool Paths;
     private ResourceDetailTable? data;
     private ResourceDetailTable Data => data!;
     private bool Loading => data == null;
+    private sealed record DetailColumn(ResourceDetailMetric Metric, int Index, bool Peak)
+    {
+        public string Key => Peak ? Metric.Key + "-peak" : Metric.Key;
+        public string Label => Peak ? "Peak " + Metric.Label : Metric.Format == "N2" ? "Avg " + Metric.Label : Metric.Label;
+        public string? Hint => Peak ? "Highest value in one observation within this measurement window." : Metric.Hint;
+    }
+    private DetailColumn[] Columns = [];
     private int request;
     protected override void OnInitialized() => Paths = Disk;
     protected override Task OnParametersSetAsync() => Refresh();
@@ -132,6 +140,13 @@
     {
         int version = ++request;
         var next = await Read(Node, Paths);
-        if (version == request) data = next;
+        if (version != request) return;
+        data = next;
+        Columns = next.Metrics.SelectMany((metric, index) => Values switch
+        {
+            SampleValueMode.Average => new[] { new DetailColumn(metric, index, false) },
+            SampleValueMode.Peak => [new DetailColumn(metric, index, true)],
+            _ => [new DetailColumn(metric, index, false), new DetailColumn(metric, index, true)]
+        }).ToArray();
     }
 }

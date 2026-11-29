@@ -64,21 +64,28 @@ internal static class WindowsSampleStream
             using var resourceCounters = collectResources ? new WindowsResourceCounters(disks) : null;
             using var capture = new VolumeFileIo(true, Array.Empty<int>(), index, frameIntervals);
             using var output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false));
+            int partsPerFrame = frameIntervals && collectResources && interval >= 4 ? 2 : 1;
+            var duration = TimeSpan.FromSeconds((double)interval / partsPerFrame);
             for (long sequence = 1; !count.HasValue || sequence <= count; sequence++)
             {
-                var duration = TimeSpan.FromSeconds(interval);
-                var host = CpuProcessSampler.ReadHost(stop.Token, duration);
-                if (guestSamples != null) await guestSamples.Begin(host, duration);
-                var cpu = await host;
-                var paths = capture.Read(true, disk, null, false, includeDiskFiles: collectResources);
-                var pathWindow = new DiskPathWindow(paths.End, paths.Seconds, disk, paths.Status, paths.EventsLost,
-                    paths.DiskBytes, paths.NamedBytes, paths.KeylessBytes,
-                    paths.Entries.Select(pair => new MeasuredFile(pair.Key, pair.Value)).ToArray(),
-                    FileActivity: paths.FileActivity);
-                var frame = new PerformanceWindow(PerformanceWindow.CurrentSchema, Environment.MachineName, boot,
-                    captureId, sequence, cpu.End.Value, cpu, pathWindow,
-                    guestSamples == null ? null : await guestSamples.Read(paths, duration),
-                    Resources: resourceCounters?.Read(paths.DiskFiles, guestSamples));
+                var parts = new PerformanceWindow[partsPerFrame];
+                var hostCounters = new HostProcessCpu();
+                for (int part = 0; part < parts.Length; part++)
+                {
+                    var host = CpuProcessSampler.ReadHost(stop.Token, duration, hostCounters);
+                    if (guestSamples != null) await guestSamples.Begin(host, duration);
+                    var cpu = await host;
+                    var paths = capture.Read(true, disk, null, false, includeDiskFiles: collectResources);
+                    var pathWindow = new DiskPathWindow(paths.End, paths.Seconds, disk, paths.Status, paths.EventsLost,
+                        paths.DiskBytes, paths.NamedBytes, paths.KeylessBytes,
+                        paths.Entries.Select(pair => new MeasuredFile(pair.Key, pair.Value)).ToArray(),
+                        FileActivity: paths.FileActivity);
+                    var resources = resourceCounters?.Read(paths.DiskFiles, guestSamples);
+                    var guests = guestSamples == null ? null : await guestSamples.Read(paths, duration, parts.Length > 1, cpu.End.Value);
+                    parts[part] = new(PerformanceWindow.CurrentSchema, Environment.MachineName, boot,
+                        captureId, sequence, cpu.End.Value, cpu, pathWindow, guests, Resources: resources);
+                }
+                var frame = parts.Length == 1 ? parts[0] : PerformanceWindowParts.Join(parts);
                 archive?.Record(frame);
                 await output.WriteLineAsync(frame.Encode());
                 await output.FlushAsync();

@@ -334,9 +334,10 @@ internal static class CpuProcessSampler
         catch (Exception e) when (!cancellation.IsCancellationRequested) { return (null, e.Message); }
     }
 
-    public static async Task<CpuProcessSample> ReadHost(CancellationToken cancellation, TimeSpan? interval = null)
+    public static async Task<CpuProcessSample> ReadHost(CancellationToken cancellation, TimeSpan? interval = null,
+        HostProcessCpu host = null)
     {
-        var host = new HostProcessCpu();
+        host ??= new HostProcessCpu();
         await Task.Delay(interval ?? TimeSpan.FromSeconds(1), cancellation).ConfigureAwait(false);
         return host.Next((int)GetActiveProcessorCount(ushort.MaxValue));
     }

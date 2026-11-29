@@ -14,21 +14,12 @@ var raw = new Dictionary<FileIoKey, FileIoTotals>
 };
 var time = DateTimeOffset.UtcNow;
 var wholeSecond = new DateTimeOffset(time.UtcTicks / TimeSpan.TicksPerSecond * TimeSpan.TicksPerSecond, TimeSpan.Zero);
-ResourcePoint[] timeline =
-[
-    new(wholeSecond, new(Active: 20, Read: 90, Write: 10), 2),
-    new(wholeSecond.AddSeconds(6), new(Active: 80, Read: 12, Write: 38), 6),
-    new(wholeSecond.AddSeconds(7), new(Active: double.NaN, Read: 9000, Write: 9000), 0),
-    new(wholeSecond.AddSeconds(8), new(Active: double.NaN), 1)
-];
-Check(ResourcePoint.Summarize(timeline, reading => reading.Active) == (65, 80, 2),
-    "timeline average uses measured duration and its peak uses the highest available sample");
-Check(ResourcePoint.Summarize(timeline, reading => reading.Read) == (31.5, 90, 2) &&
-    ResourcePoint.Summarize(timeline, reading => reading.Write) == (31, 38, 2) &&
-    ResourcePoint.Summarize(timeline, reading => reading.Read + reading.Write) == (62.5, 100, 2),
-    "peak throughput uses read and write from the same sample and excludes invalid intervals");
-Check(ResourcePoint.Summarize(timeline, reading => reading.Hypervisor) == (null, null, 0),
-    "missing measurements have no average or peak");
+Check(SampleStatistics.Peak([null, double.NaN, 0]) == 0 && SampleStatistics.Peak([null, double.NaN]) == null,
+    "zero is a measured peak and missing data has no peak");
+var attributedRate = DiskPathMeasurement.Average([(new DiskGuestRate(10, 0, 2), 5)], 10);
+Check(attributedRate is { Read: 5, Write: 0, Reads: 2 } &&
+    SampleStatistics.Average([(10, 5)], 10) == 5,
+    "a row present in only one observation contributes over its measured duration and keeps exact operations");
 var fileSeconds = new WindowsDiskActivitySamples();
 fileSeconds.Record(wholeSecond.AddMilliseconds(212), 1, new() { ReadBytes = 78_302_208, Reads = 17 });
 fileSeconds.Advance(wholeSecond.AddSeconds(1));
@@ -56,6 +47,24 @@ var window = new PerformanceWindow(PerformanceWindow.CurrentSchema, host, time.A
     new DiskPathWindow(time, 58.5, 2, null, 0, 3082, 3004, 78,
         raw.Select(pair => new MeasuredFile(pair.Key, pair.Value)).ToArray()));
 var encoded = window.Encode();
+PerformanceWindow Part(double seconds, double read, double write, long bytes) => window with
+{
+    Cpu = window.Cpu with { Seconds = seconds },
+    DiskPaths = window.DiskPaths with { Seconds = seconds, CapturedBytes = bytes, NamedBytes = 0, KeylessBytes = bytes,
+        Files = [new(unknown, new() { ReadBytes = bytes, Reads = 1 })] },
+    Resources = new(null, [new(2, "disk", "volume", ["C:"], false, read, write, 10)],
+        [new(2, unknown, new() { ReadBytes = bytes, Reads = 1 })], [])
+};
+var joined = PerformanceWindow.Decode(PerformanceWindowParts.Join([Part(2, 90, 10, 32), Part(6, 12, 38, 96)]).Encode());
+var joinedRates = joined.Resources.Disks.Single();
+Check(joinedRates.ReadMiB == 31.5 && joinedRates.WriteMiB == 31 &&
+    joined.DiskPaths.Totals().Equals(new FileIoTotals { ReadBytes = 128, Reads = 2 }) &&
+    joined.Resources.Files.Single().Totals.Equals(joined.DiskPaths.Totals()),
+    "the refresh average weights the observations and preserves exact bytes and operations");
+double? PeakTransfer(PerformanceWindow frame) =>
+    SampleStatistics.Peak(frame.Parts.Select(part => part.Resources.Disks.Single().ReadMiB + part.Resources.Disks.Single().WriteMiB));
+Check(PeakTransfer(joined) == 100 && PeakTransfer(PerformanceWindowParts.Join([Part(3, 11, 15, 128), Part(5, 9, 7, 70)])) == 26,
+    "the total peak uses the same observation and can fall when the next refresh replaces the window");
 var decoded = PerformanceWindow.Decode(encoded);
 Check(decoded.Resources == null, "older sample windows may omit resource measurements");
 Check(decoded.DiskPaths.FileActivity == null &&

@@ -121,6 +121,8 @@ p { margin: .75rem 0; }
 .resource-chart-compact { font-size: .88rem; margin: .05rem 0 0; }
 .resource-chart-compact .resource-metrics { display: flex; flex-wrap: wrap; gap: .03rem .47rem; }
 .resource-chart-compact .resource-metrics div { gap: .28rem; }
+.sample-value + .sample-value { margin-inline-start: .35rem; }
+.sample-value small { font-weight: 400; color: GrayText; }
 [data-processor="true"][data-expanded="false"]:not(.resource-overview) > .resource-card-face > .resource-card-summary {
     display: flex; align-items: center; gap: .42rem;
 }

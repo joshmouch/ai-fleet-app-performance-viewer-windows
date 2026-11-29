@@ -40,10 +40,12 @@ All groupings use the same system totals. A VHDX's Processes and Paths include g
 
 The Disk overview breaks captured host reads and writes into Windows files, VM/WSL disk files, and unattributed I/O. Its totals cover the file trace window. The timeline reports the device-counter rates and peak active time. At system and host scope, the overview shows how many measured disk instances it includes and the rate reported separately by any excluded instances. Those rates can overlap where a volume and its backing drives both report the same I/O.
 
-In **View settings → History → Chart values**, choose **Average**, **Peak**, or **Both** for CPU and Disk charts.
-The average is weighted by each recorded sample's duration. The peak is the highest recorded sample. Device total
-uses read plus write from the same sample, so its peak can be lower than the sum of the two directional peaks.
-A single stored capture supplies its interval average. Peaks are available on live timelines.
+In **View settings → Display → Sample values**, choose **Average**, **Peak**, or **Both** (the default).
+The setting applies to CPU and Disk summaries, cards, processes and paths. The Windows collector takes two observations
+per refresh at the default sampling rate. Averages use the duration of the latest measurement window, and peaks use the
+highest observation within that window. The chart keeps earlier averages as history. Device total uses read plus write
+from the same observation. Operation totals count the full window and peak operation counts describe a single observation.
+Older recordings with interval totals can display their averages. A dash in a peak column indicates missing observations.
 
 Disk details expand Windows kernel I/O into guest processes when their samples identify the activity. Remaining kernel requests appear under the measured virtual disk, Windows file, filesystem metadata, or paging workload. Requests without a path are shown as unattributed Windows disk I/O. A backing file shared by multiple guest devices keeps its host bytes on the backing file. The guest device rows still show their own measured file activity.
 

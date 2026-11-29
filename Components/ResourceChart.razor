@@ -2,27 +2,34 @@
 @using Microsoft.AspNetCore.Components.Web
 
 <div class="resource-chart @(Compact ? "resource-chart-compact" : "")" title="@MeasurementHint">
-    @if (MetricsVisible && Compact && (Current.Length > 0 || HostIoShare != null))
+    @if (MetricsVisible && Compact && (Summary.Length > 0 || HostIoShare != null))
     {
         <dl class="resource-metrics">
-            @foreach (var metric in Current)
+            @foreach (var row in Summary)
             {
-                <div class="@metric.Class" title="@metric.Hint"><dt>@Label(metric)</dt>
-                    <dd>@Format(metric, metric.Read(Node.Reading))</dd></div>
+                <div class="@row.Metric.Class" title="@row.Metric.Hint"><dt>@Label(row.Metric)</dt>
+                    <dd>
+                        @if (ShowAverage) { <span class="sample-value"><small>avg</small> @Format(row.Metric, row.Average)</span> }
+                        @if (ShowPeak) { <span class="sample-value"><small>peak</small> @Format(row.Metric, row.Peak)</span> }
+                    </dd>
+                </div>
             }
             @if (HostIoShare is string share)
             {
-                <div><dt>@(Node.Kind == ResourceKind.GuestDevice ? "Backing I/O" : "Host I/O")</dt><dd>@share</dd></div>
+                <div><dt>@ShareLabel</dt><dd>
+                    @if (ShowAverage) { <span class="sample-value"><small>avg</small> @share</span> }
+                    @if (ShowPeak) { <span class="sample-value"><small>peak</small> @PeakShare</span> }
+                </dd></div>
             }
         </dl>
     }
     else if (MetricsVisible && (Summary.Length > 0 || HostIoShare != null))
     {
-        <table class="timeline-metrics" aria-label="Timeline statistics">
+        <table class="timeline-metrics" aria-label="Latest sample statistics">
             <thead><tr>
                 <th scope="col"><span class="visually-hidden">Measurement</span></th>
-                @if (ShowAverage) { <th scope="col" class="num" title="Time-weighted average of the recorded samples">Average</th> }
-                @if (ShowPeak) { <th scope="col" class="num" title="@(Stored ? "This stored window supplies the interval average only." : "Highest recorded sample over the timeline")">Peak</th> }
+                @if (ShowAverage) { <th scope="col" class="num" title="Average during the latest measurement window">Average</th> }
+                @if (ShowPeak) { <th scope="col" class="num" title="@(Stored ? "This stored window supplies the interval average only." : "Highest observed reading within the latest measurement window")">Peak</th> }
             </tr></thead>
             <tbody>
                 @foreach (var row in Summary)
@@ -39,8 +46,10 @@
                 }
                 @if (HostIoShare is string share)
                 {
-                    <tr><th scope="row">@(Node.Kind == ResourceKind.GuestDevice ? "Current backing I/O" : "Current host I/O")</th>
-                        <td class="num" colspan="@(ShowAverage && ShowPeak ? 2 : 1)">@share</td></tr>
+                    <tr><th scope="row">@ShareLabel</th>
+                        @if (ShowAverage) { <td class="num">@share</td> }
+                        @if (ShowPeak) { <td class="num">@PeakShare</td> }
+                    </tr>
                 }
             </tbody>
         </table>
@@ -48,17 +57,28 @@
     @if (MetricsVisible && Breakdown is { } captured)
     {
         <table class="disk-breakdown" aria-label="Captured disk I/O by workload in MiB per second"
-            title="Captured host file I/O from the selected trace window. The timeline statistics cover the recorded device samples.">
+            title="Captured host file I/O from the trace. Device counters are measured separately.">
             <thead>
                 <tr><th scope="col">@(Stored ? "Stored capture" : "Latest capture")</th>
-                    <th class="num" scope="col">Read MiB/s</th><th class="num" scope="col">Write MiB/s</th></tr>
+                    @if (ShowAverage) { <th class="num" scope="col">Avg read</th><th class="num" scope="col">Avg write</th> }
+                    @if (ShowPeak) { <th class="num" scope="col">Peak read</th><th class="num" scope="col">Peak write</th> }
+                </tr>
             </thead>
             <tbody>
-                <tr><th scope="row">Windows files</th><td class="num">@FormatRate(captured.WindowsFiles.Read)</td><td class="num">@FormatRate(captured.WindowsFiles.Write)</td></tr>
-                <tr><th scope="row" title="VHDX and AVHDX files">VM/WSL disk files</th><td class="num">@FormatRate(captured.BackingFiles.Read)</td><td class="num">@FormatRate(captured.BackingFiles.Write)</td></tr>
-                <tr><th scope="row" title="Captured requests without a file path">Unattributed I/O</th><td class="num">@FormatRate(captured.Unattributed.Read)</td><td class="num">@FormatRate(captured.Unattributed.Write)</td></tr>
+                @foreach (var row in CaptureRows)
+                {
+                    var rate = row.Read(captured);
+                    var parts = BreakdownParts.Select(row.Read).ToArray();
+                    <tr><th scope="row" title="@row.Hint">@row.Label</th>
+                        @if (ShowAverage) { <td class="num">@FormatRate(rate.Read)</td><td class="num">@FormatRate(rate.Write)</td> }
+                        @if (ShowPeak)
+                        {
+                            <td class="num">@FormatRate(SampleStatistics.Peak(parts.Select(part => (double?)part.Read)))</td>
+                            <td class="num">@FormatRate(SampleStatistics.Peak(parts.Select(part => (double?)part.Write)))</td>
+                        }
+                    </tr>
+                }
             </tbody>
-            <tfoot><tr><th scope="row">Total</th><td class="num">@FormatRate(captured.Total.Read)</td><td class="num">@FormatRate(captured.Total.Write)</td></tr></tfoot>
         </table>
     }
     @if (GraphVisible && Plotted.Length > 0)
@@ -115,17 +135,27 @@
     [Parameter] public bool Metrics { get; set; } = true;
     [Parameter] public bool Stored { get; set; }
     [Parameter] public DiskIoBreakdown? Breakdown { get; set; }
-    [Parameter] public TimelineValues Values { get; set; }
+    [Parameter] public DiskIoBreakdown[] BreakdownParts { get; set; } = [];
+    [Parameter] public SampleValueMode Values { get; set; }
     [Parameter] public IReadOnlyList<ResourcePoint> History { get; set; } = [];
+    [Parameter] public ResourceNode[] Parts { get; set; } = [];
 
     private bool HideGraph, HideMetrics;
     private bool Compact => !Controls && !Graph;
     private bool GraphVisible => Controls ? !HideGraph : Graph;
     private bool MetricsVisible => Controls ? !HideMetrics : Metrics;
-    private bool ShowAverage => Values != TimelineValues.Peak;
-    private bool ShowPeak => Values != TimelineValues.Average;
+    private bool ShowAverage => Values != SampleValueMode.Peak;
+    private bool ShowPeak => Values != SampleValueMode.Average;
     private sealed record Metric(string Label, string Unit, string Class, Func<ResourceReading, double?> Read, string? Hint = null);
-    private sealed record MetricSummary(Metric Metric, double? Average, double? Peak, int Samples);
+    private sealed record MetricSummary(Metric Metric, double? Average, double? Peak);
+    private sealed record CaptureRow(string Label, Func<DiskIoBreakdown, DiskGuestRate> Read, string? Hint = null);
+    private static readonly CaptureRow[] CaptureRows =
+    [
+        new("Windows files", capture => capture.WindowsFiles),
+        new("VM/WSL disk files", capture => capture.BackingFiles, "VHDX and AVHDX files"),
+        new("Unattributed I/O", capture => capture.Unattributed, "Captured requests without a file path"),
+        new("Total MiB/s", capture => capture.Total)
+    ];
     private static readonly Metric DiskRead = new("Read", " MiB/s", "read", r => r.Read);
     private static readonly Metric DiskWrite = new("Write", " MiB/s", "write", r => r.Write);
     private static readonly Metric[] DiskMetrics = [
@@ -158,6 +188,8 @@
     private bool HasMetrics => Current.Length > 0 || Summary.Length > 0 || HostIoShare != null || Breakdown.HasValue;
     private string? HostIoShare => Disk && Node.Kind is not (ResourceKind.System or ResourceKind.Host) && Node.HostShare is double share
         ? FormatShare(share) : null;
+    private string ShareLabel => Node.Kind == ResourceKind.GuestDevice ? "Backing I/O" : "Host I/O";
+    private string PeakShare => SampleStatistics.Peak(Parts.Select(part => part.HostShare)) is double share ? FormatShare(share) : "—";
     private static string FormatShare(double share) => share is > 0 and < .0001 ? $"<{.0001:P2}" : $"{share:P2}";
     private string? MeasurementHint
     {
@@ -190,23 +222,14 @@
         Current = metrics.Where(metric => Known(metric.Read(Node.Reading))).ToArray();
         Plotted = !Compact && !Stored
             ? metrics.Where(metric => metric != DiskTotal && HasTrend(metric)).ToArray() : [];
-        Summary = Compact ? [] : ReadSummary(metrics);
+        Summary = ReadSummary(metrics);
     }
     private MetricSummary[] ReadSummary(Metric[] metrics)
     {
-        var rows = metrics.Select(metric =>
-        {
-            var (average, peak, samples) = ResourcePoint.Summarize(History, metric.Read);
-            return new MetricSummary(metric, Stored ? metric.Read(Node.Reading) : average, peak, samples);
-        }).Where(row => Known(row.Average) || Known(row.Peak)).ToArray();
-
-        if (rows.Length >= 3 && rows[0].Metric == DiskTotal &&
-            rows[0].Samples == rows[1].Samples && rows[0].Samples == rows[2].Samples)
-        {
-            // Round the directional averages consistently so their displayed sum matches.
-            rows[0] = rows[0] with { Average = RoundRate(rows[1].Average) + RoundRate(rows[2].Average) };
-        }
-        return rows;
+        return metrics.Select(metric => new MetricSummary(metric,
+            metric == DiskTotal ? RoundRate(Node.Reading.Read) + RoundRate(Node.Reading.Write) : metric.Read(Node.Reading),
+            SampleStatistics.Peak(Parts.Select(part => metric.Read(part.Reading)))))
+            .Where(row => Known(row.Average) || Known(row.Peak)).ToArray();
     }
     private static bool Known(double? value) => value is double number && double.IsFinite(number);
     private bool HasTrend(Metric metric)
@@ -223,7 +246,7 @@
         return Disk && value is > 0 and < .005 ? $"<{.01:0.00}{metric.Unit}" : $"{value:0.##}{metric.Unit}";
     }
     private static double? RoundRate(double? rate) => rate is double value ? Math.Round(value, 2) : null;
-    private static string FormatRate(double value) => value is > 0 and < .005 ? $"<{.01:0.00}" : $"{value:0.##}";
+    private static string FormatRate(double? value) => value is null ? "—" : value is > 0 and < .005 ? $"<{.01:0.00}" : $"{value:0.##}";
     private double RateMaximum => Math.Max(1, Math.Max(Math.Max(Node.Reading.Read ?? 0, Node.Reading.Write ?? 0),
         History.Select(point => Math.Max(point.Reading.Read ?? 0, point.Reading.Write ?? 0)).DefaultIfEmpty().Max()));
 

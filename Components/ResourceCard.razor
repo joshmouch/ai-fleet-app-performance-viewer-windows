@@ -37,7 +37,7 @@
             @if (Overview || GraphOpen || MetricsVisible && (!Disk || Node.HostShare > 0 || DiskActivity.HasActivity(ChartNode.Reading)))
             {
                 <ResourceChart Node="ChartNode" Disk="Disk" Controls="Overview" Graph="GraphOpen" Metrics="MetricsVisible" Stored="Stored"
-                    Breakdown="Breakdown" Values="Values"
+                    Breakdown="Breakdown" BreakdownParts="BreakdownParts" Values="Values" Parts="ReadParts(Node.Id)"
                     History="@(Overview || GraphOpen ? ReadHistory(Node.Id) : [])" />
             }
         </div>
@@ -58,7 +58,7 @@
     </div>
     @if (DetailsOpen)
     {
-        <ResourceDetails Node="Node" Read="ReadDetails" Disk="Disk" BandPercent="BandPercent" SortChanged="SortChanged" />
+        <ResourceDetails Node="Node" Read="ReadDetails" Disk="Disk" BandPercent="BandPercent" SortChanged="SortChanged" Values="Values" />
     }
     @if (Children.Length > 0)
     {
@@ -66,7 +66,7 @@
             @foreach (var child in Children)
             {
                 <ResourceCard @key="child.Node.Id" Node="child.Node" Disk="Disk" SelectedId="@SelectedId" VisibleChildren="VisibleChildren"
-                    ReadHistory="ReadHistory" ReadDetails="ReadDetails" BandPercent="BandPercent" Selection="Selection" Scope="Scope"
+                    ReadHistory="ReadHistory" ReadParts="ReadParts" ReadDetails="ReadDetails" BandPercent="BandPercent" Selection="Selection" Scope="Scope"
                     CardReading="child.Reading" SortChanged="SortChanged" Values="Values" />
             }
         </div>
@@ -84,7 +84,7 @@
                     aria-label="Resize the details pane with the pointer or arrow keys"></button>
             }
             <ResourceDetails Node="Node" Read="ReadDetails" Disk="Disk" BandPercent="BandPercent" Close="CloseFromPane"
-                SortChanged="SortChanged" />
+                SortChanged="SortChanged" Values="Values" />
         </div>
     }
 </article>
@@ -93,6 +93,7 @@
     [Parameter, EditorRequired] public ResourceNode Node { get; set; } = default!;
     [Parameter, EditorRequired] public Func<ResourceNode, ResourceCardEntry[]> VisibleChildren { get; set; } = default!;
     [Parameter, EditorRequired] public Func<string, IReadOnlyList<ResourcePoint>> ReadHistory { get; set; } = default!;
+    [Parameter, EditorRequired] public Func<string, ResourceNode[]> ReadParts { get; set; } = default!;
     [Parameter, EditorRequired] public Func<ResourceNode, bool, Task<ResourceDetailTable>> ReadDetails { get; set; } = default!;
     [Parameter] public string? SelectedId { get; set; }
     [Parameter] public EventCallback<string?> Selection { get; set; }
@@ -101,7 +102,8 @@
     [Parameter] public bool Overview { get; set; }
     [Parameter] public bool Stored { get; set; }
     [Parameter] public DiskIoBreakdown? Breakdown { get; set; }
-    [Parameter] public TimelineValues Values { get; set; }
+    [Parameter] public DiskIoBreakdown[] BreakdownParts { get; set; } = [];
+    [Parameter] public SampleValueMode Values { get; set; }
     [Parameter] public bool PaneOpen { get; set; }
     [Parameter] public string? EmptyCards { get; set; }
     [Parameter] public EventCallback OpenPane { get; set; }

@@ -151,6 +151,11 @@ internal static class WindowsDiskConformance
 
             var resources = frame.Resources!;
             var measured = disk.Totals();
+            if (frame.Parts is not { Length: 2 } parts ||
+                !DiskIoMerge.Sum(parts.Select(part => part.DiskPaths.Totals())).Equals(measured) ||
+                Math.Abs(parts.Sum(part => part.DiskPaths.Seconds) - disk.Seconds) > .001 ||
+                parts[^1].DiskPaths.End != disk.End || parts.Any(part => part.DiskPaths.Seconds <= 0))
+                throw new InvalidDataException("The live refresh must preserve both measured observations and their combined totals.");
             var byDisk = DiskIoMerge.Sum(resources.Files.Select(file => file.Totals));
             if (measured.TotalBytes != disk.CapturedBytes || !measured.Equals(byDisk))
                 throw new InvalidDataException("The viewer host and per-disk byte or operation totals disagree.");

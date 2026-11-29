@@ -874,7 +874,8 @@ internal sealed class GuestIoWatch : IDisposable
 
     public sealed record Snapshot(Dictionary<FileIoKey, FileIoTotals> Paths, Dictionary<FileIoKey, FileIoTotals> Processes,
         string Device, int Seconds, double DiskSeconds, long DiskReadBytes, long DiskWriteBytes,
-        bool Limited, long Latest, string Error);
+        bool Limited, long Latest, string Error, TimedSample[] Samples = null);
+    public sealed record TimedSample(DateTimeOffset End, GuestIoSample Value);
 
     public GuestIoWatch(VmDisk disk)
     {
@@ -888,7 +889,7 @@ internal sealed class GuestIoWatch : IDisposable
         var snapshot = current;
         if (snapshot.Latest != 0 && Stopwatch.GetElapsedTime(snapshot.Latest).TotalSeconds >= VolumeFileIo.WindowSeconds)
             return snapshot with { Paths = new(), Processes = new(), Device = null, Seconds = 0, DiskSeconds = 0,
-                DiskReadBytes = 0, DiskWriteBytes = 0, Limited = false, Latest = 0 };
+                DiskReadBytes = 0, DiskWriteBytes = 0, Limited = false, Latest = 0, Samples = [] };
         return snapshot;
     }
 
@@ -947,7 +948,9 @@ internal sealed class GuestIoWatch : IDisposable
         }
         foreach (var entry in paths)
             FileIoTotals.AddTo(processes, entry.Key.ProcessKey, entry.Value);
-        current = new Snapshot(paths, processes, device, seconds, diskSeconds, diskRead, diskWrite, limited, latest, error);
+        var ended = DateTimeOffset.UtcNow;
+        current = new Snapshot(paths, processes, device, seconds, diskSeconds, diskRead, diskWrite, limited, latest, error,
+            frames.Select(frame => new TimedSample(ended - Stopwatch.GetElapsedTime(frame.Completed, now), frame.Sample)).ToArray());
     }
 
     public void Dispose()
