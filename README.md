@@ -38,7 +38,7 @@ Open **View settings** beside the CPU and Disk buttons. **Disk cards** groups th
 
 All groupings use the same system totals. A VHDX's Processes and Paths include guest activity tied to that backing file. They report guest logical I/O separately from measured Windows read and write rates.
 
-The Disk overview breaks captured host reads and writes into Windows files, VM/WSL disk files, and unattributed I/O. Its totals cover the file trace window. The timeline reports the device-counter rates and peak active time.
+The Disk overview breaks captured host reads and writes into Windows files, VM/WSL disk files, and unattributed I/O. Its totals cover the file trace window. The timeline reports the device-counter rates and peak active time. At system and host scope, the overview shows how many measured disk instances it includes and the rate reported separately by any excluded instances. Those rates can overlap where a volume and its backing drives both report the same I/O.
 
 Card colors use the same scale at every nesting level. CPU colors show the share of total host CPU capacity, including for individual logical processors. Disk colors show the share of captured host read and write bytes in the current disk coverage. Grouping, search, and drilling into a card keep that host reference. A guest device shows its own file rates, including cached I/O, and takes its color from the host traffic of its mapped backing file. Devices with a shared backing file stay neutral when their individual host shares are unavailable.
 

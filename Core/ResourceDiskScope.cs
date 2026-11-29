@@ -33,6 +33,26 @@ public static class ResourceDiskScope
             ? DiskIoBreakdown.Measure(SelectFiles(frame, disk, null, includeAll), frame.DiskPaths.Seconds)
             : null;
 
+    public static (int Included, int Measured, double ExcludedMiB) DeviceCoverage(
+        IEnumerable<PerformanceWindow> frames, bool includeAll)
+    {
+        int included = 0, measured = 0;
+        double excludedMiB = 0;
+        foreach (var frame in frames)
+        {
+            if (frame.Resources is not { } samples) continue;
+            var visible = VisibleNumbers(samples, includeAll);
+            foreach (var disk in samples.Disks)
+            {
+                if (disk.ReadMiB == null && disk.WriteMiB == null) continue;
+                measured++;
+                if (visible == null || visible.Contains(disk.Number)) included++;
+                else excludedMiB += disk.ReadMiB.GetValueOrDefault() + disk.WriteMiB.GetValueOrDefault();
+            }
+        }
+        return (included, measured, excludedMiB);
+    }
+
     private static HashSet<string>? BackingPaths(PerformanceWindow frame, ResourceNode node, bool includeAll)
     {
         if (node.BackingPath != null) return new([node.BackingPath], PathComparer);

@@ -35,6 +35,9 @@ Check(measuredDisk.Disk == 2 && owner.Kind == ResourceKind.VirtualMachine && own
     vhdx.BackingPath == backing.Path && vhdx.Type == null, "storage volume contains the owning VM and its VHDX");
 Check(diskTree.Reading is { Active: 46, Read: 8, Write: 12 } && vhdx.Reading.Active == null,
     "device counters exclude backing layers and VHDX active time stays unavailable");
+Check(ResourceDiskScope.DeviceCoverage([measured], false) == (1, 2, 40d) &&
+    ResourceDiskScope.DeviceCoverage([measured], true) == (2, 2, 0d),
+    "disk overview reports the same disk population as its counters, with the excluded rates separately");
 DiskFileMeasurement[] directoryFixture =
 [
     new(2, new(4, "System", @"D:\Source\one"), new() { WriteBytes = 25, Writes = 2 }),

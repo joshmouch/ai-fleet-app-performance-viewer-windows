@@ -19,6 +19,10 @@
                             @onclick="Select" @onclick:stopPropagation="true">@Node.Name</button>
                     }
                 </div>
+                @if (OverviewContext is string context)
+                {
+                    <span class="overview-context" title="@OverviewContextHint">@context</span>
+                }
                 @if (Node.Kind == ResourceKind.VirtualDisk && Node.Type is string owner)
                 {
                     <span class="resource-owner" title="@($"Owned by {owner}")">@owner</span>
@@ -102,6 +106,8 @@
     [Parameter] public EventCallback OpenPane { get; set; }
     [Parameter] public EventCallback ClosePane { get; set; }
     [Parameter] public RenderFragment? Breadcrumb { get; set; }
+    [Parameter] public string? OverviewContext { get; set; }
+    [Parameter] public string? OverviewContextHint { get; set; }
     [Parameter] public int BandPercent { get; set; }
     [Parameter] public EventCallback<string> SortChanged { get; set; }
     [Parameter] public ResourceReading? CardReading { get; set; }

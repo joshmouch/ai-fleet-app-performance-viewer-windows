@@ -95,6 +95,7 @@ p { margin: .75rem 0; }
 .resource-name { border: 0; color: CanvasText; font: inherit; font-weight: 650; margin: 0; background: transparent; padding: 0; text-align: start; }
 .resource-name[aria-pressed="true"] { background: transparent; color: CanvasText; }
 .resource-owner { margin-inline-start: auto; font-size: .8rem; }
+.overview-context { font-size: .8rem; color: color-mix(in srgb, CanvasText 78%, Canvas); }
 .scope-action { margin-left: auto; }
 .resource-owner + .scope-action { margin-left: 0; }
 .resource-chart { align-items: stretch; margin-block: .08rem; }

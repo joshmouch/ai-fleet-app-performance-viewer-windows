@@ -14,9 +14,10 @@
         else
         {
             if (Disk) { BuildDiskCards(scope); }
+            var diskCoverage = ReadDiskCoverage();
             <ResourceCard @key="scope.Id" Node="scope" Disk="Disk" Overview="true" Stored="Archive.Active" SelectedId="@selected"
                 VisibleChildren="ReadChildren" ReadHistory="ReadHistory" ReadDetails="ReadDetails"
-                EmptyCards="@EmptyCards" Breakdown="@ReadBreakdown()"
+                EmptyCards="@EmptyCards" Breakdown="@ReadBreakdown()" OverviewContext="@diskCoverage.Label" OverviewContextHint="@diskCoverage.Hint"
                 BandPercent="@Math.Clamp(Preferences.Band ?? 0, 0, 100)" Selection="Select" Scope="ChangeScope"
                 SortChanged="ChangeSort"
                 PaneOpen="@(!closedPanes.Contains(scope.Id))" OpenPane="OpenPane" ClosePane="ClosePane">
@@ -310,6 +311,20 @@
             coverage.Sum(guest => Math.Max(0, guest.HostCores!.Value - guest.AttributedCores)));
         return attributed.HasValue && unassigned.HasValue
             ? $"Guest processes {Format(attributed)}% · Unattributed {Format(unassigned)}% of host CPU" : null;
+    }
+
+    private (string? Label, string? Hint) ReadDiskCoverage()
+    {
+        if (!Disk || Archive.Active || scope.Kind is not (ResourceKind.System or ResourceKind.Host)) return default;
+        var (included, measured, excludedMiB) = ResourceDiskScope.DeviceCoverage(FramesFor(scope), Preferences.AllDisks);
+        if (measured == 0) return default;
+
+        const string overlap = "Storage Spaces volumes and their backing drives can report the same transfers.";
+        if (included == measured)
+            return ($"All {measured} measured disk instances", overlap);
+
+        var label = $"{included} of {measured} disk instances · {excludedMiB:N1} MiB/s on excluded counters";
+        return (label, $"The default includes mounted disks and Storage Spaces virtual disks. {overlap}");
     }
 
     private DiskIoBreakdown? ReadBreakdown()
