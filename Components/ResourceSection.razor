@@ -405,11 +405,13 @@
     {
         if (projectionInput is not { } input || !ReferenceEquals(input.Sources, Sources) || input.Archive != Archive ||
             input.Visibility.Host != Preferences.Host || input.Visibility.AllDisks != Preferences.AllDisks ||
+            input.Visibility.AttributeKernelDiskIo != Preferences.AttributeKernelDiskIo ||
             input.Visibility.Guests != Preferences.Guests || !input.Visibility.HiddenGuests.SetEquals(Preferences.HiddenGuests))
         {
             input = new(Sources, Frames.ToArray(), new ViewerPreferences
             {
                 Host = Preferences.Host, AllDisks = Preferences.AllDisks, Guests = Preferences.Guests,
+                AttributeKernelDiskIo = Preferences.AttributeKernelDiskIo,
                 HiddenGuests = new(Preferences.HiddenGuests)
             }, Archive);
             projectionInput = input;
@@ -437,7 +439,10 @@
                     var row = r.ToDiskRow(physical ? stored.Host : stored.Scope);
                     return physical ? row : row with { Guest = DiskGuestRate.From(row.Totals, seconds) };
                 });
-                yield return new(stored.Host, entries.ToArray(), physical ? seconds : null);
+                yield return new(stored.Host,
+                    physical ? ResourceDiskScope.AttributeKernelIo(entries, attributeKernel: input.Visibility.AttributeKernelDiskIo)
+                        : entries.ToArray(),
+                    physical ? seconds : null);
             }
             yield break;
         }
@@ -452,7 +457,7 @@
             }
             if (frame.DiskPaths.Seconds <= 0) continue;
             var entries = ResourceDiskScope.Rows(frame, node, target => input.Visibility.IncludesGuest(frame.Host, target),
-                input.Visibility.AllDisks);
+                input.Visibility.AllDisks, input.Visibility.AttributeKernelDiskIo);
             yield return new(frame.Host, entries, frame.DiskPaths.Seconds);
         }
         // A standalone guest source has no Windows backing-file identity.

@@ -40,6 +40,12 @@ All groupings use the same system totals. A VHDX's Processes and Paths include g
 
 The Disk overview breaks captured host reads and writes into Windows files, VM/WSL disk files, and unattributed I/O. Its totals cover the file trace window. The timeline reports the device-counter rates and peak active time. At system and host scope, the overview shows how many measured disk instances it includes and the rate reported separately by any excluded instances. Those rates can overlap where a volume and its backing drives both report the same I/O.
 
+Disk details expand Windows kernel I/O into guest processes when their samples identify the activity. Remaining kernel requests appear under the measured virtual disk, Windows file, filesystem metadata, or paging workload. Requests without a path are shown as unattributed Windows disk I/O. A backing file shared by multiple guest devices keeps its host bytes on the backing file. The guest device rows still show their own measured file activity.
+
+In **View settings**, **Disk details** → **Break down Windows System I/O** is on by default. Turn it off
+to retain the Windows System (PID 4) name for host requests that remain after guest expansion.
+**Show activity inside guests** controls the separate expansion into guest processes and paths.
+
 Card colors use the same scale at every nesting level. CPU colors show the share of total host CPU capacity, including for individual logical processors. Disk colors show the share of captured host read and write bytes in the current disk coverage. Grouping, search, and drilling into a card keep that host reference. A guest device shows its own file rates, including cached I/O, and takes its color from the host traffic of its mapped backing file. Devices with a shared backing file stay neutral when their individual host shares are unavailable.
 
 The Disk source selector can also read archived physical or guest-logical intervals from a ClickHouse HTTP endpoint. Configure a `FileHistory` array on the web server. For example, one entry can be `{"Name":"Workstation history","Endpoint":"http://127.0.0.1:8123/","Host":"WORKSTATION","Scope":"host","Layer":"physical","LookbackHours":24}`. For authenticated endpoints set `User` and `PasswordEnvironment` on the entry. The latter names an environment variable on the server. Use HTTPS for credentials sent to a remote endpoint.

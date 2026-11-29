@@ -46,14 +46,17 @@ public static class GuestProjection
     public static DiskIoRow[] DiskRows(PerformanceWindow frame, Func<string, bool> selected,
         Func<GuestDiskWindow, bool> inScope = null)
     {
-        var disks = (frame.Guests?.Disks ?? []).Where(d => selected(d.Target) && (inScope?.Invoke(d) ?? true) &&
-            d.Seconds > 0 && d.Files.Length > 0).ToArray();
+        var devices = (frame.Guests?.Disks ?? []).Where(d => inScope?.Invoke(d) ?? true).ToArray();
+        var disks = devices.Where(d => selected(d.Target) && d.Seconds > 0 && d.Files.Length > 0).ToArray();
         if (disks.Length == 0)
             return frame.DiskPaths.Files.Select(f => new DiskIoRow(f.File, frame.Host, f.Totals)).ToArray();
         var entries = frame.DiskPaths.Files.ToDictionary(f => f.File, f => f.Totals);
         var backing = entries.ToLookup(pair => pair.Key.Path, StringComparer.OrdinalIgnoreCase);
+        var claims = devices.SelectMany(device => device.BackingPaths.Distinct(StringComparer.OrdinalIgnoreCase))
+            .ToLookup(path => path, StringComparer.OrdinalIgnoreCase);
         var expansions = disks
-            .Select(d => new DiskIoExpansion(d.Machine, d.BackingPaths.SelectMany(path => backing[path]).ToArray(),
+            .Select(d => new DiskIoExpansion(d.Machine, d.BackingPaths.Distinct(StringComparer.OrdinalIgnoreCase)
+                .Where(path => claims[path].Count() == 1).SelectMany(path => backing[path]).ToArray(),
                 d.Files.ToDictionary(f => f.File, f => f.Totals), d.Seconds)).ToArray();
         return DiskIoMerge.Expand(frame.Host, entries, expansions, true);
     }

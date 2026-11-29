@@ -35,7 +35,7 @@ public sealed record ResourceDetailTable(ResourceDetailMetric[] Metrics, Resourc
     public string[] LabelColumns => Paths ? ["Process", "File", "Folder", "PID", "Environment"] : ProcessColumns;
     public static string[] Identity(string process, int pid, string environment, FileIoKey? file = null)
     {
-        var identity = new[] { process, pid.ToString(CultureInfo.CurrentCulture), environment };
+        var identity = new[] { process, pid < 0 ? "" : pid.ToString(CultureInfo.CurrentCulture), environment };
         return file is { } path
             ? [process, path.Path.Length == 0 ? "Unresolved file path" : path.Filename, path.Filepath, identity[1], environment]
             : identity;

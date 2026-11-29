@@ -4,13 +4,15 @@ public static class ResourceDiskScope
 {
     private static readonly StringComparer PathComparer = StringComparer.OrdinalIgnoreCase;
 
-    public static DiskIoRow[] Rows(PerformanceWindow frame, ResourceNode node, Func<string, bool> includesGuest, bool includeAll)
+    public static DiskIoRow[] Rows(PerformanceWindow frame, ResourceNode node, Func<string, bool> includesGuest, bool includeAll,
+        bool attributeKernel = true)
     {
         if (node.Kind is ResourceKind.WindowsIo or ResourceKind.UnattributedIo)
         {
             var workload = node.Kind == ResourceKind.WindowsIo ? DiskIoWorkload.WindowsFile : DiskIoWorkload.Unattributed;
-            return SelectFiles(frame, null, null, includeAll).Where(file => DiskIoBreakdown.Classify(file.File.Path) == workload)
-                .Select(file => new DiskIoRow(file.File, frame.Host, file.Totals)).ToArray();
+            return AttributeKernelIo(SelectFiles(frame, null, null, includeAll)
+                .Where(file => DiskIoBreakdown.Classify(file.File.Path) == workload)
+                .Select(file => new DiskIoRow(file.File, frame.Host, file.Totals)), attributeKernel: attributeKernel);
         }
 
         var backing = BackingPaths(frame, node, includeAll);
@@ -20,8 +22,47 @@ public static class ResourceDiskScope
             .GroupBy(row => row.File).Select(group => new MeasuredFile(group.Key, DiskIoMerge.Sum(group.Select(row => row.Totals))))
             .ToArray();
         var scoped = frame with { DiskPaths = frame.DiskPaths with { Files = files } };
-        return GuestProjection.DiskRows(scoped, includesGuest,
-            backing == null ? null : guest => guest.BackingPaths.Any(backing.Contains));
+        return AttributeKernelIo(GuestProjection.DiskRows(scoped, includesGuest,
+            backing == null ? null : guest => guest.BackingPaths.Any(backing.Contains)), frame.Resources?.VirtualDisks, attributeKernel);
+    }
+
+    public static DiskIoRow[] AttributeKernelIo(IEnumerable<DiskIoRow> rows, VirtualDiskMeasurement[]? virtualDisks = null,
+        bool attributeKernel = true)
+    {
+        if (!attributeKernel) return rows.ToArray();
+
+        var owners = (virtualDisks ?? []).Where(disk => disk.Machine != null)
+            .ToLookup(disk => disk.Path, disk => disk.Machine!, PathComparer);
+        return rows.Select(row =>
+        {
+            var file = row.Key;
+            if (row.Guest.HasValue || file.Pid != 4) return row;
+
+            string machine = row.Machine;
+            string workload;
+            if (string.IsNullOrEmpty(file.Path))
+                workload = "Unattributed Windows disk I/O";
+            else if (FileIoKey.IsVirtualDisk(file.Path))
+            {
+                var matches = owners[file.Path].Distinct(PathComparer).Take(2).ToArray();
+                if (matches.Length == 1) machine = matches[0];
+                workload = $"Virtual disk · {file.Filename}";
+            }
+            else
+            {
+                // These names identify operating-system files, even when the initiating application is unknown.
+                workload = file.Filename.ToUpperInvariant() switch
+                {
+                    "PAGEFILE.SYS" or "SWAPFILE.SYS" => "Windows paging",
+                    "HIBERFIL.SYS" => "Windows hibernation",
+                    "$MFT" or "$MFTMIRR" or "$LOGFILE" or "$BITMAP" or "$BOOT" or "$SECURE" or "$VOLUME" or
+                    "$ATTRDEF" or "$BADCLUS" or "$UPCASE" or "$QUOTA" or "$OBJID" or "$REPARSE" or "$USNJRNL"
+                        or "$USNJRNL:$J" => $"Filesystem metadata · {file.Filename}",
+                    _ => $"Windows file · {file.Filename}"
+                };
+            }
+            return row with { Key = file with { Pid = -1, Process = workload }, Machine = machine };
+        }).ToArray();
     }
 
     public static IEnumerable<GuestDiskWindow> DeviceWindows(PerformanceWindow frame, ResourceNode node) =>

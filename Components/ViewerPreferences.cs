@@ -12,6 +12,7 @@ public sealed class ViewerPreferences
     public bool Guests { get; set; } = true;
     public HashSet<Guest> HiddenGuests { get; set; } = [];
     public bool AllDisks { get; set; }
+    public bool AttributeKernelDiskIo { get; set; } = true;
     public double MinCpuActivity { get; set; }
     public double MinDiskActivity { get; set; } = DiskActivity.DefaultActiveCutoff;
     public double MinRate { get; set; } = DiskActivity.DefaultTransferCutoff;

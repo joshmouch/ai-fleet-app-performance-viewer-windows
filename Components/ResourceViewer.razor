@@ -70,6 +70,17 @@
                             </div>
                         </section>
                     }
+                    @if (preferences.ShowDisk)
+                    {
+                        <section aria-labelledby="disk-details-settings-title">
+                            <h2 id="disk-details-settings-title">Disk details</h2>
+                            <div class="settings-fields">
+                                <label title="Identify the files and workloads behind PID 4. Show activity inside guests controls whether virtual disks expand to guest processes and paths.">
+                                    <input type="checkbox" @bind="preferences.AttributeKernelDiskIo" @bind:after="Save" /> Break down Windows System I/O
+                                </label>
+                            </div>
+                        </section>
+                    }
                     @if (preferences.ShowCpu)
                     {
                         <section aria-labelledby="cpu-settings-title">

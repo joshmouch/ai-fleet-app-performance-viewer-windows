@@ -174,6 +174,44 @@ Check(awaitingCard.Reading.Active == 20 &&
 var layeredDisk = GuestProjection.DiskRows(layered, _ => true);
 Check(layeredDisk.Any(r => r.Key.Path == "/repo/a") && DiskIoMerge.Sum(layeredDisk.Select(r => r.Totals)).Equals(window.DiskPaths.Totals()), "guest path replay conserves four totals");
 Check(GuestProjection.DiskRows(layered, _ => false).Single(r => r.Key == backing).Totals.Equals(raw[backing]), "toggle restores backing file");
+var sharedGuestWindow = layered with { Guests = layered.Guests with
+{
+    Disks = [.. layered.Guests.Disks, layered.Guests.Disks[0] with { Device = "/dev/sdb", Machine = "other", Target = "other" }]
+} };
+foreach (Func<string, bool> visibleGuest in new Func<string, bool>[] { _ => true, target => target != "other" })
+{
+    var sharedRows = GuestProjection.DiskRows(sharedGuestWindow, visibleGuest);
+    Check(sharedRows.Single(row => row.Key == backing).Totals.Equals(raw[backing]) &&
+        sharedRows.Where(row => row.Guest.HasValue).All(row => row.Totals.Equals(default(FileIoTotals))) &&
+        DiskIoMerge.Sum(sharedRows.Select(row => row.Totals)).Equals(window.DiskPaths.Totals()),
+        "a shared backing budget stays on the disk and cannot be assigned twice or claimed by the only visible device");
+}
+var metadata = new FileIoKey(4, "System", @"D:\$Mft");
+var fileActivity = new FileIoKey(4, "System", @"D:\cache\state.db");
+var paging = new FileIoKey(4, "System", @"D:\pagefile.sys");
+var kernelTrace = new[] { backing, unknown, metadata, fileActivity, paging }
+    .Select(key => new DiskIoRow(key, host, raw[backing])).Append(new(new(19, "worker", fileActivity.Path), host, raw[unknown]))
+    .ToArray();
+var kernelRows = ResourceDiskScope.AttributeKernelIo(kernelTrace, [new(2, backing.Path, "guest-one", "guest-one")]);
+Check(kernelRows[0] is { Machine: "guest-one", Key.Process: "Virtual disk · disk.vhdx" } &&
+    kernelRows[1].Key.Process == "Unattributed Windows disk I/O" &&
+    kernelRows[2].Key.Process == "Filesystem metadata · $Mft" &&
+    kernelRows[3].Key.Process == "Windows file · state.db" &&
+    kernelRows[4].Key.Process == "Windows paging" &&
+    kernelRows[5] == kernelTrace[5] && kernelRows.Take(5).All(row => row.Key.Pid < 0) &&
+    kernelRows.Select(row => row.Key.Path).SequenceEqual(kernelTrace.Select(row => row.Key.Path)) &&
+    DiskIoMerge.Sum(kernelRows.Select(row => row.Totals)).Equals(DiskIoMerge.Sum(kernelTrace.Select(row => row.Totals))),
+    "kernel attribution exposes workload and path without inventing an owning process or changing any I/O totals");
+Check(ResourceDiskScope.AttributeKernelIo(kernelTrace, attributeKernel: false).SequenceEqual(kernelTrace),
+    "turning off Windows System attribution retains the original process IDs, paths and totals");
+var kernelScope = ResourceTree.Build(true, [layered], (_, _) => true, includeAllDisks: true);
+var guestsWithRawKernel = ResourceDiskScope.Rows(layered, kernelScope, _ => true, includeAll: true, attributeKernel: false);
+var filesWithGuestsOff = ResourceDiskScope.Rows(layered, kernelScope, _ => false, includeAll: true);
+Check(guestsWithRawKernel.Any(row => row.Key.Path == "/repo/a" && row.Guest.HasValue) &&
+    filesWithGuestsOff.Any(row => row.Key.Path == backing.Path && row.Key.Process == "Virtual disk · disk.vhdx") &&
+    DiskIoMerge.Sum(guestsWithRawKernel.Select(row => row.Totals)).Equals(window.DiskPaths.Totals()) &&
+    DiskIoMerge.Sum(filesWithGuestsOff.Select(row => row.Totals)).Equals(window.DiskPaths.Totals()),
+    "Windows System attribution and guest expansion are independent, and both preserve host byte and operation totals");
 
 var otherBacking = new FileIoKey(4, "System", @"E:\vm\buildkit.AVHDX");
 var otherHost = new FileIoTotals { ReadBytes = 661, WriteBytes = 997, Reads = 2, Writes = 11 };
@@ -273,6 +311,7 @@ foreach (var node in new[] { narrowed, storageLayout.Children.Single(node => nod
     var rows = ResourceDiskScope.Rows(twoDisks, node, _ => true, false);
     var expected = node.Kind == ResourceKind.VirtualDisk ? raw[backing] : window.DiskPaths.Totals();
     Check(rows.Any(row => row.Key.Path == "/repo/a") && rows.All(row => row.Key.Path != "/cache/layers") &&
+        rows.All(row => row.Key.Process != "System") &&
         DiskIoMerge.Sum(rows.Select(row => row.Totals)).Equals(expected),
         "volume and VHDX exclude sibling guest disk paths and preserve each directional total");
 }
