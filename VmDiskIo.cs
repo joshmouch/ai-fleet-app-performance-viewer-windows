@@ -23,20 +23,12 @@ internal sealed record VmDiskOwners(string Label, VmDisk Attachment);
 internal static class VmDiskIo
 {
     private static readonly Encoding ScriptEncoding = new UTF8Encoding(false);
-    /// <summary>The VM disk inventory. Its WSL registry and process reads are synchronous, so the caller runs it on the
-    /// thread pool.</summary>
+    private static readonly Lazy<Task<VmDisk[]>> Inventory = new(() => Task.Run(ReadAttachments));
+
+    /// <summary>Resolve the cached startup attachments against this consumer’s volume paths.</summary>
     public static async Task<Dictionary<string, VmDiskOwners>> ReadInventory(CancellationToken cancellation, VolumePathIndex paths)
     {
-        // Registration owns the VHDX identity. Running state can change while the viewer is open.
-        var wsl = CpuProcessSampler.ReadWslDistros().Where(distro => distro.Vhdx != null).ToArray();
-        VmDisk[] hyperV;
-        try { hyperV = await Task.Run(() => ReadHyperV(cancellation), cancellation).ConfigureAwait(false); }
-        catch (Exception) when (!cancellation.IsCancellationRequested && wsl.Length > 0)
-        {
-            hyperV = Array.Empty<VmDisk>();
-        }
-        var attachments = hyperV.Concat(wsl
-            .Select(distro => new VmDisk("WSL / " + distro.Name, distro.Vhdx, "", -1, false, distro.Name)));
+        var attachments = await Inventory.Value.WaitAsync(cancellation).ConfigureAwait(false);
         return attachments.Where(disk => !string.IsNullOrEmpty(disk?.Path))
             .GroupBy(disk => Normalize(paths.Resolve(disk.Path, null) ?? disk.Path), StringComparer.OrdinalIgnoreCase).ToDictionary(
             group => group.Key, group =>
@@ -47,7 +39,21 @@ internal static class VmDiskIo
             }, StringComparer.OrdinalIgnoreCase);
     }
 
-    private static VmDisk[] ReadHyperV(CancellationToken cancellation)
+    private static VmDisk[] ReadAttachments()
+    {
+        // Registration owns the VHDX identity. Running state can change while the viewer is open.
+        var wsl = CpuProcessSampler.ReadWslDistros().Where(distro => distro.Vhdx != null).ToArray();
+        VmDisk[] hyperV;
+        try { hyperV = ReadHyperV(); }
+        catch (Exception) when (wsl.Length > 0)
+        {
+            hyperV = Array.Empty<VmDisk>();
+        }
+        return hyperV.Concat(wsl
+            .Select(distro => new VmDisk("WSL / " + distro.Name, distro.Vhdx, "", -1, false, distro.Name))).ToArray();
+    }
+
+    private static VmDisk[] ReadHyperV()
     {
         const string scsi = "Microsoft:Hyper-V:Synthetic SCSI Controller";
         const string component = "Msvm_VirtualSystemSettingDataComponent";
@@ -60,7 +66,6 @@ internal static class VmDiskIo
         foreach (ManagementObject configuration in configurations)
         using (configuration)
         {
-            cancellation.ThrowIfCancellationRequested();
             var name = (string)configuration["ElementName"];
             var resources = new Dictionary<string, (string Type, string Parent, string Slot)>(StringComparer.OrdinalIgnoreCase);
             using var allocations = configuration.GetRelated("Msvm_ResourceAllocationSettingData", component, null, null, null, null, false, options);
@@ -74,7 +79,6 @@ internal static class VmDiskIo
             foreach (ManagementObject disk in disks)
             using (disk)
             {
-                cancellation.ThrowIfCancellationRequested();
                 if ((string)disk["ResourceSubType"] != "Microsoft:Hyper-V:Virtual Hard Disk" ||
                     disk["HostResource"] is not string[] { Length: > 0 } paths)
                     continue;
@@ -88,7 +92,6 @@ internal static class VmDiskIo
                 {
                     result.Add(new VmDisk(name, path, controller, slot, one));
                     if (!Path.GetExtension(path).Equals(".avhdx", StringComparison.OrdinalIgnoreCase)) break;
-                    cancellation.ThrowIfCancellationRequested();
                 }
             }
         }
@@ -106,11 +109,27 @@ internal static class VmDiskIo
             {
                 using var input = service.GetMethodParameters("GetVirtualHardDiskSettingData");
                 input["Path"] = path;
-                using var output = service.InvokeMethod("GetVirtualHardDiskSettingData", input,
-                    new InvokeMethodOptions { Timeout = TimeSpan.FromSeconds(5) });
-                return (uint)output["ReturnValue"] == 0 && output["SettingData"] is string settings
-                    ? XDocument.Parse(settings).Descendants("PROPERTY").FirstOrDefault(p => (string)p.Attribute("NAME") == "ParentPath")?.Element("VALUE")?.Value
-                    : null;
+                var result = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var observer = new ManagementOperationObserver();
+                observer.ObjectReady += (_, args) =>
+                {
+                    using var output = args.NewObject;
+                    result.TrySetResult(output["ReturnValue"] is uint code && code == 0
+                        ? output["SettingData"] as string : null);
+                };
+                observer.Completed += (_, _) => result.TrySetResult(null);
+                service.InvokeMethod(observer, "GetVirtualHardDiskSettingData", input, null);
+                try
+                {
+                    var settings = result.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+                    return settings == null ? null : XDocument.Parse(settings).Descendants("PROPERTY")
+                        .FirstOrDefault(p => (string)p.Attribute("NAME") == "ParentPath")?.Element("VALUE")?.Value;
+                }
+                catch (TimeoutException)
+                {
+                    observer.Cancel();
+                    return null;
+                }
             }
         }
         catch (Exception error) when (error is ManagementException or UnauthorizedAccessException or

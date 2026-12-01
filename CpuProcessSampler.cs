@@ -27,35 +27,52 @@ internal static class CpuProcessSampler
     [DllImport("kernel32.dll")]
     private static extern uint GetActiveProcessorCount(ushort groupNumber);
 
-    public static CpuExpansionTarget[] ReadTargets()
+    private static readonly Lazy<int> LogicalProcessors = new(() => (int)GetActiveProcessorCount(ushort.MaxValue));
+    private static readonly object GuestDiscovery = new();
+    private static long nextGuestRead;
+    private static Guest[] guests = [];
+
+    public static CpuExpansionTarget[] ReadTargets() => ReadTargets(WindowsProcesses.Capture());
+
+    public static CpuExpansionTarget[] ReadTargets(IReadOnlyList<WindowsProcesses.Entry> snapshot)
     {
         var targets = new List<CpuExpansionTarget>();
-        try
+        targets.AddRange(ReadGuests().Select(guest => new CpuExpansionTarget(guest.Name)));
+        if (FindWslProcess(snapshot) is { } wsl)
         {
-            targets.AddRange(ReadGuests().Select(guest => new CpuExpansionTarget(guest.Name)));
+            var worker = snapshot.FirstOrDefault(entry => entry.Pid == wsl.ParentPid);
+            string counter = worker.Pid > 0 ? ReadWslCounterName(worker) : null;
+            targets.Add(new CpuExpansionTarget("WSL", IsWsl: true, CounterName: counter));
         }
-        catch (Exception e) when (e is ManagementException or UnauthorizedAccessException or COMException) { }
-        if (FindWslProcess() is int wslPid)
-            targets.Add(new CpuExpansionTarget("WSL", IsWsl: true, CounterName: ReadWslCounterName(wslPid)));
         return targets.ToArray();
     }
 
-    private static string ReadWslCounterName(int wslPid)
+    private static string ReadWslCounterName(WindowsProcesses.Entry worker)
     {
-        try
-        {
-            using var wsl = new ManagementObject($"Win32_Process.Handle='{wslPid}'");
-            using var worker = new ManagementObject($"Win32_Process.Handle='{wsl["ParentProcessId"]}'");
-            if (worker["CommandLine"] is string command)
-                foreach (string argument in command.Split(' ', StringSplitOptions.RemoveEmptyEntries))
-                    if (Guid.TryParse(argument.Trim('"'), out Guid vm))
-                        return vm.ToString();
-        }
-        catch (Exception e) when (e is ManagementException or UnauthorizedAccessException or COMException) { }
+        if (WindowsProcesses.ReadCommandLine(worker.Pid, worker.Name) is string command)
+            foreach (string argument in command.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+                if (Guid.TryParse(argument.Trim('"'), out Guid vm))
+                    return vm.ToString();
         return null;
     }
 
     private static Guest[] ReadGuests()
+    {
+        lock (GuestDiscovery)
+        {
+            if (Stopwatch.GetTimestamp() < nextGuestRead)
+                return guests;
+            try { Volatile.Write(ref guests, QueryGuests()); }
+            catch (Exception e) when (e is ManagementException or UnauthorizedAccessException or COMException)
+            {
+                Volatile.Write(ref guests, []);
+            }
+            finally { nextGuestRead = Stopwatch.GetTimestamp() + 15 * Stopwatch.Frequency; }
+            return guests;
+        }
+    }
+
+    private static Guest[] QueryGuests()
     {
         using var query = new ManagementObjectSearcher(@"root\virtualization\v2",
             "SELECT ElementName, ProcessID FROM Msvm_ComputerSystem WHERE EnabledState = 2");
@@ -73,53 +90,42 @@ internal static class CpuProcessSampler
         return guests.OrderBy(guest => guest.Name, StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
-    private static GuestOwner[] ReadGuestOwners(HashSet<string> selected)
+    private static GuestOwner[] ReadGuestOwners(HashSet<string> selected,
+        IReadOnlyList<WindowsProcesses.Entry> snapshot)
     {
-        var guests = ReadGuests().Where(guest => selected.Contains(guest.Name)).ToArray();
-        if (guests.Length == 0)
+        var owners = Volatile.Read(ref guests).Where(guest => selected.Contains(guest.Name)).ToArray();
+        if (owners.Length == 0)
             return Array.Empty<GuestOwner>();
 
-        var processesByWorker = guests.ToDictionary(guest => guest.WorkerPid, _ => new HashSet<int>());
-        using var query = new ManagementObjectSearcher(
-            "SELECT Name, ProcessId, ParentProcessId FROM Win32_Process WHERE Name LIKE 'vmmem%'");
-        query.Options.Timeout = TimeSpan.FromSeconds(5);
-        using var rows = query.Get();
-        foreach (ManagementObject row in rows)
-            using (row)
-            {
-                if (IsVmmem((string)row["Name"]) &&
-                    processesByWorker.TryGetValue(Convert.ToInt32(row["ParentProcessId"]), out var processes))
-                    processes.Add(Convert.ToInt32(row["ProcessId"]));
-            }
-        return guests.Select(guest => new GuestOwner(guest.Name, processesByWorker[guest.WorkerPid])).ToArray();
+        var processesByWorker = owners.Select(guest => guest.WorkerPid).Distinct().ToDictionary(pid => pid, _ => new HashSet<int>());
+        foreach (var entry in snapshot)
+            if (entry.Name.Equals("vmmem", StringComparison.OrdinalIgnoreCase) &&
+                processesByWorker.TryGetValue(entry.ParentPid, out var processes))
+                processes.Add(entry.Pid);
+        return owners.Select(guest => new GuestOwner(guest.Name, processesByWorker[guest.WorkerPid])).ToArray();
     }
-
-    private static bool IsVmmem(string name) =>
-        string.Equals(name, "vmmem", StringComparison.OrdinalIgnoreCase) ||
-        string.Equals(name, "vmmem.exe", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>One cluster CPU sample. Its process starts, registry and WMI reads are synchronous, so the caller runs it on
     /// the thread pool.</summary>
     public static async Task<ClusterCpuSample> ReadCluster(CpuExpansionTarget[] targets, CancellationToken cancellation,
-        Task<CpuProcessSample> hostSample = null, TimeSpan? interval = null)
+        IReadOnlyList<WindowsProcesses.Entry> snapshot = null, Task<CpuProcessSample> hostSample = null,
+        TimeSpan? interval = null)
     {
-        var hostTask = hostSample ?? Task.Run(() => ReadHost(cancellation), cancellation);
+        if (hostSample == null)
+        {
+            var hostCounters = new HostProcessCpu();
+            snapshot = hostCounters.Snapshot;
+            hostSample = ReadHost(cancellation, interval, hostCounters);
+        }
+        var hostTask = hostSample;
         var hypervisorTask = Task.Run(() => ReadGuestBudgets(targets, interval ?? TimeSpan.FromSeconds(1), cancellation), cancellation);
         var selected = targets.Where(target => !target.IsWsl).Select(target => target.Name)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         bool expandWsl = targets.Any(target => target.IsWsl);
-        int? wslPid = expandWsl ? FindWslProcess() : null;
+        int? wslPid = expandWsl ? FindWslProcess(snapshot)?.Pid : null;
         var wslNames = wslPid.HasValue ? ReadRunningWslDistros(cancellation)
             : Task.FromResult((Distros: Array.Empty<WslDistro>(), Failure: (string)null));
-        GuestOwner[] owners;
-        try
-        {
-            owners = selected.Count == 0 ? Array.Empty<GuestOwner>() : ReadGuestOwners(selected);
-        }
-        catch (Exception e) when (e is ManagementException or UnauthorizedAccessException or COMException)
-        {
-            owners = Array.Empty<GuestOwner>();
-        }
+        var owners = selected.Count == 0 ? Array.Empty<GuestOwner>() : ReadGuestOwners(selected, snapshot);
         var (distrosToSample, listFailure) = await wslNames.ConfigureAwait(false);
         cancellation.ThrowIfCancellationRequested();
         var guestTasks = targets.Where(target => !target.IsWsl)
@@ -207,11 +213,10 @@ internal static class CpuProcessSampler
     private static double AssignedCores(IEnumerable<CpuProcessRow> rows) =>
         rows.Sum(row => row.AttributedCores ?? 0);
 
-    private static int? FindWslProcess()
+    private static WindowsProcesses.Entry? FindWslProcess(IReadOnlyList<WindowsProcesses.Entry> snapshot)
     {
-        var processes = Process.GetProcessesByName("vmmemWSL");
-        try { return processes.Length == 1 ? processes[0].Id : null; }
-        finally { foreach (var process in processes) process.Dispose(); }
+        var matches = snapshot.Where(entry => entry.Name.Equals("vmmemWSL", StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+        return matches.Length == 1 ? matches[0] : null;
     }
 
     /// <summary>Every distro's sample or, for one that failed, the reason.</summary>
@@ -339,6 +344,6 @@ internal static class CpuProcessSampler
     {
         host ??= new HostProcessCpu();
         await Task.Delay(interval ?? TimeSpan.FromSeconds(1), cancellation).ConfigureAwait(false);
-        return host.Next((int)GetActiveProcessorCount(ushort.MaxValue));
+        return host.Next(LogicalProcessors.Value);
     }
 }

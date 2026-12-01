@@ -20,13 +20,13 @@ internal sealed class WindowsGuestSamples : IAsyncDisposable
 
     internal VmDiskOwners FindOwner(string path) => disks?.GetValueOrDefault(VmDiskIo.Normalize(path));
 
-    public WindowsGuestSamples(VolumePathIndex paths)
+    public WindowsGuestSamples(VolumePathIndex paths, IReadOnlyList<WindowsProcesses.Entry> snapshot)
     {
         this.paths = paths;
-        RefreshInventory();
+        RefreshInventory(snapshot);
     }
 
-    private void RefreshInventory()
+    private void RefreshInventory(IReadOnlyList<WindowsProcesses.Entry> snapshot)
     {
         var cancellation = stop.Token;
         discovered = Stopwatch.GetTimestamp();
@@ -35,14 +35,14 @@ internal sealed class WindowsGuestSamples : IAsyncDisposable
             CpuExpansionTarget[] found = [];
             try
             {
-                found = CpuProcessSampler.ReadTargets();
+                found = CpuProcessSampler.ReadTargets(snapshot);
                 return (found, await VmDiskIo.ReadInventory(cancellation, paths), (string)null);
             }
             catch (Exception e) when (!cancellation.IsCancellationRequested) { return (found, null, e.Message); }
         }, cancellation);
     }
 
-    public async Task Begin(Task<CpuProcessSample> host, TimeSpan interval)
+    public async Task Begin(IReadOnlyList<WindowsProcesses.Entry> snapshot, Task<CpuProcessSample> host, TimeSpan interval)
     {
         if (discovery is { IsCompleted: true })
         {
@@ -51,7 +51,7 @@ internal sealed class WindowsGuestSamples : IAsyncDisposable
             VmDiskIo.RetainCpuSessions(targets.Where(t => !t.IsWsl).Select(t => t.Name));
         }
         if (discovery == null && Stopwatch.GetElapsedTime(discovered) >= TimeSpan.FromMinutes(1))
-            RefreshInventory();
+            RefreshInventory(snapshot);
         await ConsumeCpu();
         if (pendingCpu == null && targets.Length > 0)
         {
@@ -59,7 +59,7 @@ internal sealed class WindowsGuestSamples : IAsyncDisposable
             var cancellation = stop.Token;
             pendingCpu = Task.Run(async () =>
             {
-                var sample = await CpuProcessSampler.ReadCluster(selected, cancellation, host, interval);
+                var sample = await CpuProcessSampler.ReadCluster(selected, cancellation, snapshot, host, interval);
                 return new GuestCpuWindow(sample.Host.End.Value, sample);
             }, cancellation);
         }

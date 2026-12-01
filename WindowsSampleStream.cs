@@ -60,20 +60,21 @@ internal static class WindowsSampleStream
 
             var captureId = Guid.NewGuid();
             DateTimeOffset? boot = ReadBoot();
-            await using var guestSamples = collectGuests ? new WindowsGuestSamples(index) : null;
+            var hostCounters = new HostProcessCpu();
+            await using var guestSamples = collectGuests ? new WindowsGuestSamples(index, hostCounters.Snapshot) : null;
             using var resourceCounters = collectResources ? new WindowsResourceCounters(disks) : null;
-            using var capture = new VolumeFileIo(true, Array.Empty<int>(), index, frameIntervals);
+            using var capture = new VolumeFileIo(true, Array.Empty<int>(), index, frameIntervals, hostCounters.Snapshot);
             using var output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false));
             int partsPerFrame = frameIntervals && collectResources && interval >= 4 ? 2 : 1;
             var duration = TimeSpan.FromSeconds((double)interval / partsPerFrame);
             for (long sequence = 1; !count.HasValue || sequence <= count; sequence++)
             {
                 var parts = new PerformanceWindow[partsPerFrame];
-                var hostCounters = new HostProcessCpu();
                 for (int part = 0; part < parts.Length; part++)
                 {
+                    var snapshot = hostCounters.Snapshot;
                     var host = CpuProcessSampler.ReadHost(stop.Token, duration, hostCounters);
-                    if (guestSamples != null) await guestSamples.Begin(host, duration);
+                    if (guestSamples != null) await guestSamples.Begin(snapshot, host, duration);
                     var cpu = await host;
                     var paths = capture.Read(true, disk, null, false, includeDiskFiles: collectResources);
                     var pathWindow = new DiskPathWindow(paths.End, paths.Seconds, disk, paths.Status, paths.EventsLost,
@@ -107,6 +108,7 @@ internal static class WindowsSampleStream
         try
         {
             using var query = new ManagementObjectSearcher("SELECT LastBootUpTime FROM Win32_OperatingSystem");
+            query.Options.Timeout = TimeSpan.FromSeconds(5);
             using var rows = query.Get();
             foreach (ManagementObject row in rows)
                 using (row)

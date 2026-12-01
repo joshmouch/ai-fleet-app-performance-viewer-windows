@@ -4,9 +4,10 @@ using System.Diagnostics;
 public sealed class HostProcessCpu
 {
     private sealed record Reading(long Timestamp, DateTimeOffset End,
-        Dictionary<(int Pid, long Started), (string Name, TimeSpan Time)> Processes, int Unavailable);
+        Dictionary<(int Pid, long Started), (string Name, TimeSpan Time)> Processes, int Unavailable, WindowsProcesses.Entry[] Snapshot);
 
     private Reading previous = Read();
+    public IReadOnlyList<WindowsProcesses.Entry> Snapshot => previous.Snapshot;
     public int Unavailable => previous.Unavailable;
 
     public CpuProcessSample Next(int logicalProcessors)
@@ -29,7 +30,19 @@ public sealed class HostProcessCpu
     {
         var times = new Dictionary<(int, long), (string, TimeSpan)>();
         int unavailable = 0;
-        foreach (var process in Process.GetProcesses())
+        var snapshot = OperatingSystem.IsWindows() ? WindowsProcesses.Capture() : Array.Empty<WindowsProcesses.Entry>();
+        if (OperatingSystem.IsWindows())
+        {
+            foreach (var entry in snapshot)
+            {
+                if (entry.Pid == 0) continue;
+                if (WindowsProcesses.TryReadCpu(entry.Pid, out long started, out var cpu))
+                    times[(entry.Pid, started)] = (entry.Name, cpu);
+                else
+                    unavailable++;
+            }
+        }
+        else foreach (var process in Process.GetProcesses())
         {
             using (process)
             {
@@ -45,6 +58,6 @@ public sealed class HostProcessCpu
                 }
             }
         }
-        return new(Stopwatch.GetTimestamp(), DateTimeOffset.UtcNow, times, unavailable);
+        return new(Stopwatch.GetTimestamp(), DateTimeOffset.UtcNow, times, unavailable, snapshot);
     }
 }

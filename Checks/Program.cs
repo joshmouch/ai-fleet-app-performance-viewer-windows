@@ -4,6 +4,33 @@ if (args is ["--disk-conformance", var viewer])
     return;
 }
 
+// Prevent a WMI process query from re-entering a collector refresh, regardless of
+// whether it is reached through CPU, disk attribution, or command-line display.
+var checks = typeof(WindowsDiskConformance).Assembly;
+var collectorSources = checks.GetManifestResourceNames()
+    .Where(name => name.StartsWith("CollectorSource/", StringComparison.Ordinal)).ToArray();
+Check(collectorSources.Contains("CollectorSource/CpuProcessSampler.cs"), "collector sources are present");
+foreach (string source in collectorSources)
+{
+    using var reader = new StreamReader(checks.GetManifestResourceStream(source)!);
+    Check(!reader.ReadToEnd().Contains("Win32_Process", StringComparison.OrdinalIgnoreCase),
+        "no WMI process query in " + source);
+}
+if (OperatingSystem.IsWindows())
+{
+    var hostCpu = new HostProcessCpu();
+    var self = hostCpu.Snapshot.Single(entry => entry.Pid == Environment.ProcessId);
+    Check(self.ParentPid > 0 && WindowsProcesses.TryReadCpu(self.Pid, out _, out _),
+        "the CPU baseline includes native process and parent identities");
+    using var current = System.Diagnostics.Process.GetCurrentProcess();
+    long started = current.StartTime.ToUniversalTime().Ticks;
+    Check(!string.IsNullOrWhiteSpace(WindowsProcesses.ReadCommandLine(self.Pid, self.Name, started)) &&
+          WindowsProcesses.ReadCommandLine(self.Pid, self.Name, started - TimeSpan.TicksPerSecond) == null,
+        "native command lines preserve PID creation-time identity");
+    hostCpu.Next(Environment.ProcessorCount);
+    Check(hostCpu.Snapshot.Any(entry => entry == self), "the next CPU refresh also uses a native process snapshot");
+}
+
 // Exercise the same public contract and reconciliation the clients consume.
 var unknown = new FileIoKey(4, "System", "");
 var backing = new FileIoKey(4, "System", @"D:\vm\disk.vhdx");
