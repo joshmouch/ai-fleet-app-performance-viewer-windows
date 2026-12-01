@@ -262,6 +262,7 @@ internal sealed class Timeline : Form
     private readonly CpuProcessDetails processDetails;
     private DiskSummary selectedVirtualDisk;
     private string virtualDiskStatus;
+    private bool diskNamesLoaded;
     private bool loadingDiskNames;
     private bool showingDisks;
     private string selectedDisk;
@@ -872,7 +873,7 @@ internal sealed class Timeline : Form
             diskGrid.Hide();
         }
 
-        if (!disks || loadingDiskNames || diskIdentities.Count > 0)
+        if (!disks || loadingDiskNames || diskNamesLoaded)
             return;
         loadingDiskNames = true;
         try
@@ -884,6 +885,7 @@ internal sealed class Timeline : Form
         catch (Exception) { } // async void: disks keep their generic names; nothing may escape to crash the viewer
         finally
         {
+            diskNamesLoaded = true;
             loadingDiskNames = false;
             if (!IsDisposed && showingDisks)
                 DiskFilterChanged(this, EventArgs.Empty);

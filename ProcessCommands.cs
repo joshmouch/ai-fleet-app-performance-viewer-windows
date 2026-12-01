@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Management;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -121,26 +120,13 @@ internal sealed class ProcessCommands : IDisposable
 
     private static Dictionary<ProcessIdentity, string> ReadWindows(ProcessIdentity[] processes)
     {
-        var byPid = processes.ToLookup(process => process.Pid);
-        string where = string.Join(" OR ", byPid.Select(group => "ProcessId=" + group.Key.ToString(CultureInfo.InvariantCulture)));
-        using var query = new ManagementObjectSearcher("SELECT ProcessId, Name, CreationDate, CommandLine FROM Win32_Process WHERE " + where);
-        query.Options.Timeout = TimeSpan.FromSeconds(5);
-        using var rows = query.Get();
         var result = new Dictionary<ProcessIdentity, string>();
-        foreach (ManagementObject row in rows)
-            using (row)
-            {
-                if (row["CommandLine"] is not string command || string.IsNullOrWhiteSpace(command))
-                    continue;
-                long started = row["CreationDate"] is string date
-                    ? ManagementDateTimeConverter.ToDateTime(date).ToUniversalTime().Ticks : 0;
-                string name = Path.GetFileNameWithoutExtension(row["Name"] as string);
-                foreach (var process in byPid[Convert.ToInt32(row["ProcessId"], CultureInfo.InvariantCulture)])
-                    if ((process.Started == 0 || Math.Abs(process.Started - started) < TimeSpan.TicksPerMillisecond) &&
-                        (string.Equals(process.Name, name, StringComparison.OrdinalIgnoreCase) ||
-                         string.Equals(process.Name, row["Name"] as string, StringComparison.OrdinalIgnoreCase)))
-                        result[process] = command;
-            }
+        foreach (var process in processes)
+        {
+            string command = WindowsProcesses.ReadCommandLine(process.Pid, process.Name, process.Started);
+            if (!string.IsNullOrWhiteSpace(command))
+                result[process] = command;
+        }
         return result;
     }
 

@@ -24,11 +24,18 @@ internal static class WindowsDiskInventory
 {
     private const int StorageSpacesBusType = 16;
 
-    internal static Dictionary<int, DiskIdentity> LoadDiskIdentities()
+    private static readonly Lazy<Dictionary<int, DiskIdentity>> Inventory = new(ReadDiskIdentities);
+
+    internal static Dictionary<int, DiskIdentity> LoadDiskIdentities() => Inventory.Value;
+
+    private static ManagementObjectSearcher Search(string scope, string query) =>
+        new(new ManagementScope(scope), new ObjectQuery(query), new EnumerationOptions { Timeout = TimeSpan.FromSeconds(5) });
+
+    private static Dictionary<int, DiskIdentity> ReadDiskIdentities()
     {
         const string storageNamespace = @"root\Microsoft\Windows\Storage";
         var identities = new Dictionary<int, DiskIdentity>();
-        using (var search = new ManagementObjectSearcher(storageNamespace, "SELECT Number, FriendlyName, BusType FROM MSFT_Disk"))
+        using (var search = Search(storageNamespace, "SELECT Number, FriendlyName, BusType FROM MSFT_Disk"))
         using (var disks = search.Get())
         {
             foreach (ManagementObject disk in disks)
@@ -47,7 +54,7 @@ internal static class WindowsDiskInventory
         try
         {
             var localNodes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            using (var search = new ManagementObjectSearcher(storageNamespace, "SELECT * FROM MSFT_StorageNode"))
+            using (var search = Search(storageNamespace, "SELECT * FROM MSFT_StorageNode"))
             using (var nodes = search.Get())
             {
                 foreach (ManagementObject node in nodes)
@@ -58,7 +65,16 @@ internal static class WindowsDiskInventory
                             localNodes.Add(node.Path.RelativePath);
                     }
             }
-            using (var search = new ManagementObjectSearcher(storageNamespace,
+            var physicalDisks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (localNodes.Count > 0)
+            {
+                using var search = Search(storageNamespace, "SELECT FriendlyName FROM MSFT_PhysicalDisk");
+                using var disks = search.Get();
+                foreach (ManagementObject disk in disks)
+                    using (disk)
+                        physicalDisks[disk.Path.RelativePath] = disk["FriendlyName"] as string;
+            }
+            using (var search = Search(storageNamespace,
                 "SELECT DiskNumber, PhysicalDisk, StorageNode FROM MSFT_StorageNodeToPhysicalDisk"))
             using (var links = search.Get())
             {
@@ -73,11 +89,8 @@ internal static class WindowsDiskInventory
                         var path = link["PhysicalDisk"] as string;
                         if (identities.ContainsKey(number) || string.IsNullOrWhiteSpace(path))
                             continue;
-                        using (var disk = new ManagementObject(path))
-                        {
-                            var model = disk["FriendlyName"] as string;
+                        if (physicalDisks.TryGetValue(new ManagementPath(path).RelativePath, out var model))
                             identities.Add(number, new DiskIdentity(model, "Physical drive"));
-                        }
                     }
             }
         }
@@ -88,7 +101,7 @@ internal static class WindowsDiskInventory
         try
         {
             var volumesByDisk = new Dictionary<int, List<DiskVolume>>();
-            using (var search = new ManagementObjectSearcher(storageNamespace, "SELECT DiskNumber, AccessPaths FROM MSFT_Partition"))
+            using (var search = Search(storageNamespace, "SELECT DiskNumber, AccessPaths FROM MSFT_Partition"))
             using (var partitions = search.Get())
             {
                 foreach (ManagementObject partition in partitions)

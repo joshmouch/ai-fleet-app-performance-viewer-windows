@@ -210,13 +210,14 @@ internal sealed class VolumeFileIo : IDisposable
         WindowsDiskActivity FileActivity = null, long LateBytes = 0);
     public sealed record VirtualSnapshot(VirtualDiskIo[] Entries, double Seconds, string Status, int EventsLost);
 
-    public VolumeFileIo(bool details, int[] virtualDisks, VolumePathIndex index, bool frameIntervals = false)
+    public VolumeFileIo(bool details, int[] virtualDisks, VolumePathIndex index, bool frameIntervals = false,
+        IReadOnlyList<WindowsProcesses.Entry> initialProcesses = null)
     {
         this.frameIntervals = frameIntervals;
         scope = new TraceScope(details, virtualDisks, index);
         detailStarted = virtualStarted = Stopwatch.GetTimestamp();
         // Run blocks for the whole trace, so it gets its own thread rather than pinning a thread-pool thread.
-        Task.Factory.StartNew(Run, TaskCreationOptions.LongRunning);
+        Task.Factory.StartNew(() => Run(initialProcesses), TaskCreationOptions.LongRunning);
     }
 
     public void SetScope(bool details, int[] virtualDisks, VolumePathIndex index)
@@ -247,7 +248,7 @@ internal sealed class VolumeFileIo : IDisposable
         }
     }
 
-    private void Run()
+    private void Run(IReadOnlyList<WindowsProcesses.Entry> initialProcesses)
     {
         try
         {
@@ -316,13 +317,8 @@ internal sealed class VolumeFileIo : IDisposable
                     lock (samples)
                         fileActivity.Advance(e.TimeStamp.ToUniversalTime());
                 };
-            foreach (var process in Process.GetProcesses())
-                using (process)
-                {
-                    try { processes[process.Id] = process.ProcessName; }
-                    catch (InvalidOperationException) { }
-                    catch (Win32Exception) { }
-                }
+            foreach (var process in initialProcesses ?? WindowsProcesses.Capture())
+                processes[process.Pid] = process.Name;
             source.Kernel.ProcessStart += e => processes[e.ProcessID] = e.ImageFileName;
             source.Kernel.ProcessStop += e => processes.Remove(e.ProcessID);
             if (fileInfoAvailable)
