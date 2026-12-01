@@ -20,7 +20,8 @@
                 EmptyCards="@EmptyCards" Breakdown="@ReadBreakdown()" BreakdownParts="@ReadBreakdownParts()" Values="Preferences.SampleValues"
                 OverviewContext="@diskCoverage.Label" OverviewContextHint="@diskCoverage.Hint"
                 BandPercent="@Math.Clamp(Preferences.Band ?? 0, 0, 100)" Selection="Select" Scope="ChangeScope"
-                SortChanged="ChangeSort"
+                SortChanged="ChangeSort" CardOrder="Preferences.CardOrder" ChangeCardOrder="CycleCardOrder"
+                ActivityShare="ActivityShare" ReadCardMetric="ReadCardMetric" ChangeCardMetric="ChangeCardMetric"
                 PaneOpen="@(!closedPanes.Contains(scope.Id))" OpenPane="OpenPane" ClosePane="ClosePane">
                 <Breadcrumb>
                     @if (Combined) { <span class="resource-section-label">@(Disk ? "Disk" : "CPU")</span> }
@@ -284,10 +285,52 @@
         }
         return [];
     }
-    private ResourceCardEntry[] ReadChildren(ResourceNode node) => Disk
-        ? diskCards.GetValueOrDefault(node.Id) ?? []
-        : node.Children.Where(ShowCpuNode).Take(Math.Clamp(Preferences.MaxCards, 1, 100))
-            .Select(child => new ResourceCardEntry(child, child.Reading)).ToArray();
+    private readonly Dictionary<string, ResourceCardMetric> cardMetrics = new(StringComparer.Ordinal);
+
+    private ResourceCardMetric GlobalCardMetric => Disk ? Preferences.DiskCardMetric : Preferences.CpuCardMetric;
+    private ResourceCardMetric? ReadCardMetric(string id) => cardMetrics.TryGetValue(id, out var metric) ? metric : null;
+    private void ChangeCardMetric((string Id, ResourceCardMetric? Metric) change)
+    {
+        if (change.Metric is { } metric) cardMetrics[change.Id] = metric;
+        else cardMetrics.Remove(change.Id);
+    }
+
+    private Task CycleCardOrder()
+    {
+        Preferences.CardOrder = Preferences.CardOrder switch
+        {
+            ResourceCardOrder.Name => ResourceCardOrder.Activity,
+            ResourceCardOrder.Activity => ResourceCardOrder.BusiestDescendant,
+            _ => ResourceCardOrder.Name
+        };
+        return SavePreferences.InvokeAsync();
+    }
+
+    private double? ActivityShare(ResourceNode node)
+    {
+        var host = root.Children.FirstOrDefault(child => child.Kind == ResourceKind.Host && child.Host == node.Host) ?? root;
+        return ResourceCardActivity.Share(node, host, ReadCardMetric(node.Id) ?? GlobalCardMetric);
+    }
+
+    private IEnumerable<ResourceNode> EligibleChildren(ResourceNode node) => Disk
+        ? (diskCards.GetValueOrDefault(node.Id) ?? []).Select(entry => entry.Node)
+        : node.Children.Where(ShowCpuNode);
+
+    private ResourceCardEntry[] ReadChildren(ResourceNode node)
+    {
+        var metric = ReadCardMetric(node.Id) ?? GlobalCardMetric;
+        var children = EligibleChildren(node);
+        var sorted = Preferences.CardOrder switch
+        {
+            ResourceCardOrder.Activity => children.OrderByDescending(child => ResourceCardActivity.Value(child, metric)),
+            ResourceCardOrder.BusiestDescendant => children.OrderByDescending(child =>
+                ResourceCardActivity.Busiest(child, metric, EligibleChildren)),
+            _ => children.OrderBy(_ => 0)
+        };
+        return sorted.ThenBy(child => child.Name, StringComparer.OrdinalIgnoreCase).ThenBy(child => child.Id, StringComparer.Ordinal)
+            .Take(Math.Clamp(Preferences.MaxCards, 1, 100)).Select(child => new ResourceCardEntry(child, child.Reading)).ToArray();
+    }
+
     private bool ShowCpuNode(ResourceNode node) =>
         ((Matches(node.Name) || Matches(node.Type)) && (node.Reading.Active == null || node.Reading.Active >= Preferences.MinCpuActivity)) ||
         node.Children.Any(ShowCpuNode);
@@ -304,12 +347,7 @@
                 .Select(child => Visit(child, matches)).Where(child => child.Visible).ToArray();
             if (children.Length > 0)
             {
-                diskCards[node.Id] = children.OrderByDescending(child => child.Reading.Active)
-                    .ThenByDescending(child => DiskActivity.Transfer(child.Reading))
-                    .ThenBy(child => child.Node.Name, StringComparer.OrdinalIgnoreCase)
-                    .Take(Math.Clamp(Preferences.MaxCards, 1, 100))
-                    .Select(child => new ResourceCardEntry(child.Node, child.Reading))
-                    .ToArray();
+                diskCards[node.Id] = children.Select(child => new ResourceCardEntry(child.Node, child.Reading)).ToArray();
             }
             var reading = node.Reading;
             bool passes = DiskActivity.MeetsCutoffs(reading, Preferences.MinDiskActivity, Preferences.MinRate);

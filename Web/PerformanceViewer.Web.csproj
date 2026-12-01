@@ -8,7 +8,6 @@
     <EmbeddedResource Include="../GuestDiskIo.py" LogicalName="GuestDiskIo.py" />
     <ProjectReference Include="../Components/PerformanceViewer.Components.csproj" />
     <ProjectReference Include="../Validation/PerformanceViewer.Validation.csproj" />
-    <Content Include="../Validation/Read-DesktopCpu.ps1" Link="Read-DesktopCpu.ps1" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup Condition="'$(ViewerSourceCheckout)' != ''">
     <Watch Include="../*.cs;../*.py;../*.sh;../PerformanceViewer.csproj" />

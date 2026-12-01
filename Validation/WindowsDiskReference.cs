@@ -5,7 +5,7 @@ using Microsoft.Diagnostics.Tracing.Session;
 
 namespace PerformanceViewer.Validation;
 
-public sealed class WindowsDiskReference : IMetricProvider
+public sealed class WindowsDiskReference(bool interactive = false) : IMetricProvider
 {
     private const int WindowCount = 3;
     private const int WindowSeconds = 60;
@@ -14,8 +14,9 @@ public sealed class WindowsDiskReference : IMetricProvider
     // The Microsoft-Windows-Kernel-Disk provider used by Resource Monitor's WDC session.
     private static readonly Guid KernelDisk = new("C7BDE69A-E1E0-4177-B6EF-283AD1525271");
     public MetricProviderInfo Info { get; } = new("resource-monitor-disk", "Resource Monitor - Disk",
-        "Compares reads, writes and file-backed activity across three matched windows.",
-        DeadlineSeconds: 270, RefreshSeconds: 900, LiveWindows: true);
+        interactive ? "Compares reads, writes and file-backed activity in one live window."
+            : "Compares reads, writes and file-backed activity across three matched windows.",
+        DeadlineSeconds: interactive ? 55 : 270, RefreshSeconds: 900, LiveWindows: true);
 
     public async Task<MetricReport> ReadAsync(Func<PerformanceWindow?> latest, CancellationToken stop)
     {
@@ -36,13 +37,18 @@ public sealed class WindowsDiskReference : IMetricProvider
         var traceStart = DateTimeOffset.UtcNow;
         var processing = Task.Run(source.Process);
         List<DiskWindow> windows;
-        int lost;
+        int lost = 0;
         try
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
-            deadline.CancelAfter(TimeSpan.FromSeconds((WindowCount + 1) * WindowSeconds));
-            windows = await ReadWindowsAsync(latest, traceStart, deadline.Token);
+            deadline.CancelAfter(TimeSpan.FromSeconds(Info.DeadlineSeconds - 7));
+            windows = await ReadWindowsAsync(latest, traceStart, initial, interactive ? 1 : WindowCount,
+                interactive ? 18 : WindowSeconds, deadline.Token);
             lost = session.EventsLost;
+        }
+        catch (TraceLoss loss)
+        {
+            return new(Info.Id, initial.Host, [], loss.Message, MetricIssue.TraceLost);
         }
         finally
         {
@@ -50,7 +56,7 @@ public sealed class WindowsDiskReference : IMetricProvider
             await processing.WaitAsync(TimeSpan.FromSeconds(6));
         }
         if (lost != 0)
-            throw new InvalidDataException($"The reference provider lost {lost} events.");
+            return new(Info.Id, initial.Host, [], $"The reference trace lost {lost:N0} events in this run.", MetricIssue.TraceLost);
 
         var results = new List<MetricResult>();
         foreach (var window in windows)
@@ -68,7 +74,7 @@ public sealed class WindowsDiskReference : IMetricProvider
             }).ToArray();
             var fileBytes = headerSamples.Sum(sample => sample.Reference.TotalBytes);
             var fileError = headerSamples.Sum(sample => Math.Abs(sample.Viewer.TotalBytes - sample.Reference.TotalBytes));
-            var headerPassed = headerSamples.Length >= 3 && fileBytes > 0 && fileError <= fileBytes * Tolerance &&
+            var headerPassed = headerSamples.Length >= (interactive ? 2 : 3) && fileBytes > 0 && fileError <= fileBytes * Tolerance &&
                 headerSamples.All(sample => sample.Reference.TotalBytes < 250_000_000 || sample.ErrorPercent <= 100 * Tolerance);
             var withinTolerance = lower.Total.TotalBytes != 0 && difference <= Tolerance &&
                 readDifference <= Tolerance && writeDifference <= Tolerance && headerPassed;
@@ -123,29 +129,27 @@ public sealed class WindowsDiskReference : IMetricProvider
     }
 
     private static async Task<List<DiskWindow>> ReadWindowsAsync(Func<PerformanceWindow?> latest,
-        DateTimeOffset traceStart, CancellationToken stop)
+        DateTimeOffset traceStart, PerformanceWindow initial, int count, int seconds, CancellationToken stop)
     {
         var windows = new List<DiskWindow>();
         DiskWindow? window = null;
-        Guid capture = Guid.Empty;
-        long sequence = 0;
-        while (windows.Count < WindowCount)
+        var previous = initial;
+        while (windows.Count < count)
         {
             await Task.Delay(TimeSpan.FromSeconds(2), stop);
             var frame = latest();
-            if (frame == null || frame.Capture == capture && frame.Sequence == sequence) continue;
-
+            if (frame == null || frame.Capture == previous.Capture && frame.Sequence <= previous.Sequence) continue;
             var disk = frame.DiskPaths;
             var start = disk.End.AddSeconds(-disk.Seconds);
-            if (start < traceStart || disk.Seconds <= 0) continue;
-            disk.RequireHostAggregate();
-            if (disk.EventsLost != 0)
-                throw new InvalidDataException($"The viewer lost {disk.EventsLost} disk events.");
-            if (frame.Capture != capture || frame.Sequence != sequence + 1 || window != null &&
-                Math.Abs((start - window.End).TotalMilliseconds) > 50)
+            int? lost = NewTraceLoss(previous, frame);
+            bool adjacent = previous.Capture == frame.Capture && frame.Sequence == previous.Sequence + 1;
+            previous = frame;
+            if (!adjacent || window != null && Math.Abs((start - window.End).TotalMilliseconds) > 50)
                 window = null;
-            capture = frame.Capture;
-            sequence = frame.Sequence;
+            if (start < traceStart || disk.Seconds <= 0 || !lost.HasValue) continue;
+            disk.RequireHostAggregate();
+            if (lost.Value > 0)
+                throw new TraceLoss($"The viewer trace lost {lost.Value:N0} events during this check.");
 
             var resources = frame.Resources!;
             var measured = disk.Totals();
@@ -181,12 +185,19 @@ public sealed class WindowsDiskReference : IMetricProvider
                 DiskIoMerge.Sum(system.Where(file => file.File.Path.Length == 0).Select(file => file.Totals)),
                 resources.Disks.Sum(d => d.ReadMiB.GetValueOrDefault() + d.WriteMiB.GetValueOrDefault()) * disk.Seconds,
                 activity, disk.LateBytes);
-            if ((window.End - window.Start).TotalSeconds < WindowSeconds) continue;
+            if ((window.End - window.Start).TotalSeconds < seconds) continue;
             windows.Add(window);
             window = null;
         }
         return windows;
     }
+
+    public static int? NewTraceLoss(PerformanceWindow previous, PerformanceWindow next) =>
+        previous.Capture != next.Capture || next.Sequence != previous.Sequence + 1 ||
+        next.DiskPaths.EventsLost < previous.DiskPaths.EventsLost
+            ? null : next.DiskPaths.EventsLost - previous.DiskPaths.EventsLost;
+
+    private sealed class TraceLoss(string message) : Exception(message);
 
     private static void CheckProjection(DiskIoRow[] rows, FileIoTotals original)
     {

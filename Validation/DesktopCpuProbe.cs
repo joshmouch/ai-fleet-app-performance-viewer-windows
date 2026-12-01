@@ -5,19 +5,17 @@ namespace PerformanceViewer.Validation;
 
 public static class DesktopCpuProbe
 {
-    internal static async Task<(DesktopCpuCapture? Capture, MetricIssue? Issue, string? Detail)> ReadAsync(string provider, CancellationToken stop)
+    internal static async Task<(DesktopCpuCapture? Capture, MetricIssue? Issue, string? Detail)> ReadAsync(string provider, string? executable, CancellationToken stop)
     {
         if (!OperatingSystem.IsWindows())
             return (null, MetricIssue.DesktopTableUnavailable, "Live desktop CPU requires the viewer in a Windows desktop session.");
-        var executable = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
-        var script = Path.Combine(AppContext.BaseDirectory, "Read-DesktopCpu.ps1");
-        if (!File.Exists(script))
-            return (null, MetricIssue.CollectionFailed, "The viewer installation is missing the Windows desktop probe.");
+        if (executable == null || !File.Exists(executable))
+            return (null, MetricIssue.NoSamples, "Waiting for the local Windows collector. Open the desktop viewer to read this reference.");
         var info = new ProcessStartInfo(executable)
         {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true
         };
-        foreach (var item in new[] { "-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-File", script, provider })
+        foreach (var item in new[] { "--read-desktop-cpu", provider })
             info.ArgumentList.Add(item);
         using var process = Process.Start(info) ?? throw new InvalidOperationException("Windows desktop probe could not start.");
         using var bound = CancellationTokenSource.CreateLinkedTokenSource(stop);
@@ -33,6 +31,8 @@ public static class DesktopCpuProbe
             if (process.ExitCode is 2 or 3 or 4)
                 return (null, process.ExitCode == 2 ? MetricIssue.OpenDesktopView : MetricIssue.DesktopTableUnavailable,
                     detail ?? "The native view returned no readable CPU rows.");
+            if (process.ExitCode == 5)
+                return (null, MetricIssue.PermissionRequired, detail);
             if (process.ExitCode != 0)
                 throw new InvalidDataException(detail ?? "The native CPU table is unavailable.");
             return (DesktopCpuReference.Decode(json), null, null);

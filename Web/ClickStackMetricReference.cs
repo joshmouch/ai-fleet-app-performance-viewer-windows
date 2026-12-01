@@ -31,7 +31,7 @@ internal sealed class ClickStackMetricReference(
             endpoint.Query.Length != 0 || endpoint.Fragment.Length != 0 ||
             source.Mode is not ("host" or "processes") || source.LookbackMinutes is < 1 or > 120 ||
             string.IsNullOrWhiteSpace(source.Environment))
-            return new(Info.Id, null, [], "Configure this provider with a ClickHouse read endpoint and an exact Fleet environment.",
+            return new(Info.Id, null, [], "Set a ClickHouse read endpoint and exact environment in the viewer’s Validation/appsettings.json or launch configuration.",
                 MetricIssue.NotConfigured);
         if (source.PasswordEnvironment != null && endpoint.Scheme != "https" && !endpoint.IsLoopback)
             throw new InvalidDataException("ClickStack credentials require HTTPS or a loopback endpoint.");
@@ -89,13 +89,13 @@ internal sealed class ClickStackMetricReference(
             var row = json.RootElement;
             static long Number(JsonElement value) => value.ValueKind == JsonValueKind.String
                 ? long.Parse(value.GetString()!, CultureInfo.InvariantCulture) : value.GetInt64();
-            var value = row.GetProperty("ReportedValue").GetDouble();
-            if (!double.IsFinite(value) || value < 0 || Number(row.GetProperty("Variants")) != 1)
-                throw new InvalidDataException("ClickStack returned conflicting or invalid points for the same series.");
+            var reading = row.GetProperty("ReportedValue");
+            double value = reading.ValueKind == JsonValueKind.Number ? reading.GetDouble() : double.NaN;
+            var valid = double.IsFinite(value) && value >= 0 && Number(row.GetProperty("Variants")) == 1;
             points.Add(new(Number(row.GetProperty("End")),
                 row.GetProperty("Host").GetString()!, row.GetProperty("Executable").GetString()!,
                 row.GetProperty("Pid").GetString()!, row.GetProperty("Birth").GetString()!,
-                row.GetProperty("State").GetString()!, value));
+                row.GetProperty("State").GetString()!, value, valid));
         }
         if (points.Count == 0) return new(Info.Id, null, [], "No readings were returned for this environment and time range.", MetricIssue.NoSamples);
         if (points.Count >= 10000) return new(Info.Id, null, [], "The ClickStack query reached its row bound. Narrow its scope.");
@@ -108,11 +108,15 @@ internal sealed class ClickStackMetricReference(
             (source.Executables.Length == 0 || source.Executables.Contains(point.Executable, StringComparer.OrdinalIgnoreCase))).ToArray();
         if (series.Length == 0 || source.Mode == "host" && series.Length != 1)
             return new(Info.Id, null, [], "The configured population is missing or contains multiple host CPU series.");
+        var rejected = series.Count(point => !point.Valid);
+        series = series.Where(point => point.Valid).ToArray();
+        if (series.Length == 0)
+            return new(Info.Id, null, [], "The current ClickStack sample has no valid readings for this population.", MetricIssue.NoSamples);
         var end = DateTimeOffset.FromUnixTimeMilliseconds(newest);
-        var preceding = points.Where(point => point.End < newest).ToArray();
-        DateTimeOffset? start = preceding.Length > 0 && newest - preceding[0].End <= TimeSpan.FromSeconds(90).TotalMilliseconds &&
-            series.All(point => preceding.Any(prior => prior.Host == point.Host && prior.Pid == point.Pid &&
-                prior.Birth == point.Birth && prior.Executable == point.Executable && prior.State == point.State))
+        var preceding = points.Where(point => point.Valid && point.End < newest).ToArray();
+        var priorSeries = preceding.Select(point => (point.Host, point.Pid, point.Birth, point.Executable, point.State)).ToHashSet();
+        DateTimeOffset? start = rejected == 0 && preceding.Length > 0 && newest - preceding[0].End <= TimeSpan.FromSeconds(90).TotalMilliseconds &&
+            series.All(point => priorSeries.Contains((point.Host, point.Pid, point.Birth, point.Executable, point.State)))
             ? DateTimeOffset.FromUnixTimeMilliseconds(preceding[0].End) : null;
         var host = series[0].Host;
         double reference = source.Mode == "host" ? 100 * (1 - series[0].Value) : 100 * series.Sum(point => point.Value);
@@ -123,8 +127,16 @@ internal sealed class ClickStackMetricReference(
                 basis, reference, Executables: source.Executables)]), frame);
         var detail = source.Mode == "host" ? "OTel system.cpu.utilization for one host. 100% minus idle."
             : "OTel process.cpu.utilization summed across the configured process population. This coverage can differ from host CPU busy time.";
+        var age = DateTimeOffset.UtcNow - end;
+        if (age.TotalMinutes >= 2) detail += $" Latest reading is {age.TotalMinutes:0} minutes old.";
+        if (rejected > 0)
+        {
+            var partial = $"Excluded {rejected:N0} invalid or conflicting CPU series. This is a lower bound for the configured population.";
+            return report with { Detail = $"{detail} {partial}",
+                Results = report.Results.Select(row => row with { ReferenceIsLowerBound = true }).ToArray() };
+        }
         return report with { Detail = string.Join(" ", new[] { detail, report.Detail }.OfType<string>()) };
     }
 
-    private sealed record Point(long End, string Host, string Executable, string Pid, string Birth, string State, double Value);
+    private sealed record Point(long End, string Host, string Executable, string Pid, string Birth, string State, double Value, bool Valid);
 }

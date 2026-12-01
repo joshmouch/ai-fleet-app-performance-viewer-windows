@@ -7,11 +7,19 @@
 @implements IDisposable
 
 <div class="switch validation-switches" role="group" aria-label="Validation providers">
-    @foreach (var provider in providers)
+    @foreach (var group in providers.GroupBy(provider => Group(provider.Name).Name))
     {
-        bool selected = runs.ContainsKey(provider.Id);
-        <button type="button" aria-pressed="@(selected ? "true" : "false")" disabled="@(!ready)"
-            title="@provider.Description" @onclick="() => Toggle(provider)" @key="provider.Id">@provider.Name</button>
+        <div class="validation-provider-group" role="group" aria-label="@group.Key">
+            @if (group.Key.Length > 0) { <span>@group.Key</span> }
+            @foreach (var provider in group)
+            {
+                bool selected = runs.ContainsKey(provider.Id);
+                <button type="button" aria-label="@provider.Name" aria-pressed="@(selected ? "true" : "false")"
+                    disabled="@(!ready)" title="@provider.Description" @onclick="() => Toggle(provider)" @key="provider.Id">
+                    @Group(provider.Name).Label
+                </button>
+            }
+        </div>
     }
 </div>
 
@@ -57,7 +65,7 @@
                         {
                             <div class="details-notice">@detail</div>
                         }
-                        <ResourceRankings Data="@Rankings(result, sorts.GetValueOrDefault(id))" Label="@($"{provider.Name} results")"
+                        <ResourceRankings Data="@Rankings(result, sorts.GetValueOrDefault(id))" Label="@($"{provider.Name} results")" LayoutKey="validation"
                             SortChanged="key => sorts[id] = key" />
                     }
                 </section>
@@ -67,6 +75,12 @@
 }
 
 @code {
+    private static (string Name, string Label) Group(string name)
+    {
+        int separator = name.IndexOf(" - ", StringComparison.Ordinal);
+        return separator < 0 ? ("", name) : (name[..separator], name[(separator + 3)..]);
+    }
+
     private const string Key = "ai-fleet-performance-viewer.validation.selected";
     private MetricProviderInfo[] providers = [];
     private readonly Dictionary<string, MetricReport> reports = [];
@@ -160,14 +174,14 @@
             MetricIssue.TimedOut => "Timed out",
             MetricIssue.NoSamples => "No sample",
             MetricIssue.CollectionFailed => "Collection failed",
+            MetricIssue.TraceLost => "Trace lost events",
             MetricIssue.PermissionRequired => "Permission required",
             _ => Verdict(report.Verdict)
         };
 
     private static string RunningDetail(MetricProviderInfo provider) => provider.LiveWindows
-        ? provider.DeadlineSeconds > 120 ? "Collecting three disk windows. Allow up to 4½ minutes."
-            : "Comparing CPU samples. Allow up to 65 seconds."
-        : "Reading the reference source.";
+        ? $"Matching live measurements. Allow up to {provider.DeadlineSeconds} seconds."
+        : provider.Description;
 
     private static readonly ResourceDetailMetric[] ComparisonColumns =
     [

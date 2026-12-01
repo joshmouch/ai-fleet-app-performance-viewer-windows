@@ -45,7 +45,7 @@
     }
     @if (!Loading && Data.Rows.Length > 0)
     {
-        <ResourceRankings Data="Data" Label="@(Paths ? "Path rankings" : "Process rankings")"
+        <ResourceRankings @key="ColumnLayout" Data="Data" Label="@(Paths ? "Path rankings" : "Process rankings")" LayoutKey="@ColumnLayout"
             BandPercent="BandPercent" Values="Values" SortChanged="SortChanged" />
     }
     else if (!Loading && Data.Note == null) { <div class="details-notice" role="status">No matching measurements</div> }
@@ -60,6 +60,7 @@
     [Parameter] public EventCallback Close { get; set; }
     [Parameter] public EventCallback<string> SortChanged { get; set; }
     private bool Paths;
+    private string ColumnLayout => Paths ? "disk-paths" : Disk ? "disk-processes" : "cpu-processes";
     private ResourceDetailTable? data;
     private ResourceDetailTable Data => data!;
     private bool Loading => data == null;

@@ -14,7 +14,8 @@ internal static class MetricAcceptance
         var failed = false;
         foreach (var id in ids.Distinct())
         {
-            using var response = await client.PostAsync("/api/validation/" + Uri.EscapeDataString(id), null);
+            using var response = await client.PostAsync("/api/validation/" + Uri.EscapeDataString(id) +
+                (id == "resource-monitor-disk" ? "?extended=true" : ""), null);
             response.EnsureSuccessStatusCode();
             var report = await response.Content.ReadFromJsonAsync<MetricReport>()
                 ?? throw new InvalidDataException("Provider returned no metrics report.");

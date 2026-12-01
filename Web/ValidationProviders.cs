@@ -8,6 +8,7 @@ internal sealed class ValidationProviders
     private readonly WindowSources sources;
     private readonly Dictionary<string, ProviderRun> runs = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim liveGate = new(1);
+    private readonly WindowsDiskReference extendedDisk = new();
     private sealed class ProviderRun
     {
         public SemaphoreSlim Gate { get; } = new(1);
@@ -22,7 +23,7 @@ internal sealed class ValidationProviders
         this.sources = sources;
         this.logger = logger;
         Add(new WindowsProcessReference());
-        Add(new WindowsDiskReference());
+        Add(new WindowsDiskReference(interactive: true));
         var captureDirectory = config["Validation:CaptureDirectory"] ??
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "AIFleetPerformanceViewerShell", "Validation");
@@ -39,7 +40,7 @@ internal sealed class ValidationProviders
             Add(new ClickStackMetricReference(new(source.Id, source.Name, DescriptionFor(source.Mode)), source, clients));
 
         void AddDesktop(string id, string name, string description) =>
-            Add(new DesktopCpuReference(new(id, name, description, RefreshSeconds: 120), Path.Combine(captureDirectory, id + ".json")));
+            Add(new DesktopCpuReference(new(id, name, description, RefreshSeconds: 120), Path.Combine(captureDirectory, id + ".json"), sources.LocalCollector));
 
         void AddClickStack(string id, string name)
         {
@@ -51,16 +52,17 @@ internal sealed class ValidationProviders
     public MetricProviderInfo[] List() => providers.Values.Select(provider => provider.Info).ToArray();
     public bool Contains(string id) => providers.ContainsKey(id);
 
-    public async Task<MetricReport> RunAsync(string id, CancellationToken stop)
+    public async Task<MetricReport> RunAsync(string id, CancellationToken stop, bool extended = false)
     {
         if (!providers.TryGetValue(id, out var provider)) throw new KeyNotFoundException("Unknown validation provider.");
+        if (extended) provider = extendedDisk;
         var run = runs[id];
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
         deadline.CancelAfter(TimeSpan.FromSeconds(provider.Info.DeadlineSeconds));
         await run.Gate.WaitAsync(stop).ConfigureAwait(false);
         try
         {
-            if (run.Result is { } cached &&
+            if (!extended && run.Result is { } cached &&
                 DateTimeOffset.UtcNow - cached.At < TimeSpan.FromSeconds(provider.Info.RefreshSeconds))
                 return cached.Report;
             MetricReport report;
@@ -86,7 +88,7 @@ internal sealed class ValidationProviders
             }
             var completed = DateTimeOffset.UtcNow;
             report = report with { CheckedAt = completed };
-            run.Result = (report, completed);
+            if (!extended && report.Verdict != MetricVerdict.Unavailable) run.Result = (report, completed);
             return report;
         }
         finally { run.Gate.Release(); }

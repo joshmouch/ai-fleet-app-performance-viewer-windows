@@ -729,6 +729,7 @@ internal sealed class VolumeFileIo : IDisposable
         VolumePathIndex pathIndex;
         WindowsDiskActivity recent = null;
         int loss = ReadEventsLost();
+        Bucket[] sealedBuckets = [];
         lock (samples)
         {
             pathIndex = scope.Paths;
@@ -750,7 +751,7 @@ internal sealed class VolumeFileIo : IDisposable
                 long through = first == 0 ? 0 : Math.Max(first, fileActivity.CompleteBefore(end));
                 var complete = through > first
                     ? frameBuckets.TakeWhile(pair => pair.Key < through).ToArray() : [];
-                captured = complete.Select(pair => pair.Value);
+                sealedBuckets = complete.Select(pair => pair.Value).ToArray();
                 foreach (var pair in complete) frameBuckets.Remove(pair.Key);
                 if (through > first)
                 {
@@ -768,6 +769,14 @@ internal sealed class VolumeFileIo : IDisposable
                 seconds = start == 0 ? 0 : Math.Max(0, Stopwatch.GetElapsedTime(floor, timestamp).TotalSeconds);
                 Trim(now);
             }
+            if (!frameIntervals) CollectBuckets(captured);
+        }
+        // Sealed interval buckets have been detached from the trace consumer.
+        // Aggregate the interval without blocking incoming ETW callbacks.
+        if (frameIntervals) CollectBuckets(sealedBuckets);
+
+        void CollectBuckets(IEnumerable<Bucket> captured)
+        {
             foreach (var bucket in captured)
             {
                 if (virtualDisk == null)

@@ -68,7 +68,7 @@ dotnet Checks/bin/Release/net10.0/PerformanceViewer.Checks.dll --disk-conformanc
 
 ### Metric provider validation
 
-Toggle **Validation** alongside CPU or Disk. Each provider toggle opens a comparison pane and starts its check. The viewer remembers the selected panes. Closing a pane or turning off Validation cancels its checks. CPU timing typically finishes within 45 seconds of a first sample. The disk trace takes three matched windows and refreshes at most once every 15 minutes while its pane is open. The JSON API and command-line acceptance check use the same providers and reuse recent reports.
+Toggle **Validation** alongside CPU or Disk. Each provider toggle opens a comparison pane and starts its check. The viewer remembers the selected panes. Closing a pane or turning off Validation cancels its checks. CPU timing typically finishes within 45 seconds of a first sample. The interactive disk check uses one short matched window and allows up to 55 seconds. Successful disk reports refresh at most once every 15 minutes while the pane is open. The command-line disk conformance check still collects three one-minute windows. A trace loss reported by either source applies to the current check.
 
 On Windows, the Source and Package shells each remember their last window position, size, and maximized state.
 
@@ -96,7 +96,7 @@ Task Manager Processes and Details, and Resource Monitor CPU and Average CPU, re
 
 Use `Display` or `ProcessorUtility` for display values whose meaning differs from per-PID processor time. `GroupedDisplay` requires a corresponding group in the viewer. A verified measurement interval is required for an acceptance verdict. The screen capture result always identifies when an interval is unavailable.
 
-ClickStack is optional. Configure `Validation:ClickStack` entries with an authenticated ClickHouse read endpoint, an exact AI Fleet environment, and `Mode` of `host` or `processes`. Built-in IDs are `clickstack-host` and `clickstack-processes`. Additional IDs can use `Executables` to limit a process rollup. For example, a PC Legion Conflux provider can use:
+ClickStack is optional. Put `Validation:ClickStack` under the viewer’s per-user `%LOCALAPPDATA%/AIFleetPerformanceViewerShell/Validation/appsettings.json`, or use launch configuration. Configure entries with an authenticated ClickHouse read endpoint, an exact AI Fleet environment, and `Mode` of `host` or `processes`. Built-in IDs are `clickstack-host` and `clickstack-processes`. Additional IDs can use `Executables` to limit a process rollup. For example, a PC Legion Conflux provider can use:
 
 ```json
 {

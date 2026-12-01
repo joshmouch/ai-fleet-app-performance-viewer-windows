@@ -1,4 +1,9 @@
 .validation-switches { flex-wrap: wrap; padding: .12rem 0; }
+.validation-switches .validation-provider-group {
+    display: inline-flex; align-items: center; flex-wrap: wrap; gap: .16rem;
+    border-inline-end: 1px solid color-mix(in srgb, CanvasText 25%, Canvas); padding-inline: .22rem .4rem;
+}
+.validation-provider-group > span { font-size: .78rem; font-weight: 650; }
 .validation-switches button { padding: .13rem .3rem; font-size: .8rem; }
 .validation-details .resource-details-tabs { font-size: .88rem; }
 .validation-details .resource-detail-facts { gap: .32rem; flex-wrap: wrap; }

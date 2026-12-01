@@ -10,7 +10,7 @@ public sealed record DesktopCpuRow(string Label, CpuReferenceBasis Basis, double
 public sealed record DesktopCpuCapture(string Provider, string Host, DateTimeOffset? Start,
     DateTimeOffset End, DesktopCpuRow[] Rows);
 
-public sealed class DesktopCpuReference(MetricProviderInfo info, string file) : IMetricProvider
+public sealed class DesktopCpuReference(MetricProviderInfo info, string file, Func<string?>? collector = null) : IMetricProvider
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
@@ -23,7 +23,7 @@ public sealed class DesktopCpuReference(MetricProviderInfo info, string file) : 
     {
         if (!File.Exists(file))
         {
-            var desktop = await DesktopCpuProbe.ReadAsync(Info.Id, stop).ConfigureAwait(false);
+            var desktop = await DesktopCpuProbe.ReadAsync(Info.Id, collector?.Invoke(), stop).ConfigureAwait(false);
             return desktop.Capture == null ? new(Info.Id, null, [], desktop.Detail, desktop.Issue)
                 : Compare(Info.Id, desktop.Capture, latest());
         }

@@ -9,7 +9,7 @@ public interface IMetricProvider
 public sealed record MetricProviderInfo(string Id, string Name, string Description,
     int DeadlineSeconds = 12, int RefreshSeconds = 60, bool LiveWindows = false);
 public enum MetricVerdict { Unavailable, Unmatched, Missing, Mismatch, Pass }
-public enum MetricIssue { OpenDesktopView, DesktopTableUnavailable, NotConfigured, TimedOut, NoSamples, CollectionFailed, PermissionRequired }
+public enum MetricIssue { OpenDesktopView, DesktopTableUnavailable, NotConfigured, TimedOut, NoSamples, CollectionFailed, PermissionRequired, TraceLost }
 
 public sealed record MetricResult(string Subject, string Unit, DateTimeOffset? Start, DateTimeOffset End,
     double Reference, double? Viewer, MetricVerdict Verdict, bool ReferenceIsLowerBound = false, double? ReferenceUpper = null);

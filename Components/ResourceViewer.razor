@@ -103,6 +103,24 @@
                                 <option value="@SampleValueMode.Peak">Peak</option>
                                 <option value="@SampleValueMode.Both">Both</option>
                             </select></label>
+                            @if (preferences.ShowCpu)
+                            {
+                                <label title="Metric used to color and order CPU cards">CPU card activity
+                                    <select @bind="preferences.CpuCardMetric" @bind:after="Save">
+                                        @foreach (var metric in ResourceCardActivity.Metrics(false))
+                                        { <option value="@metric">@ResourceCardActivity.Label(metric)</option> }
+                                    </select>
+                                </label>
+                            }
+                            @if (preferences.ShowDisk)
+                            {
+                                <label title="File I/O uses Windows trace bytes. Active time uses device counters.">Disk card activity
+                                    <select @bind="preferences.DiskCardMetric" @bind:after="Save">
+                                        @foreach (var metric in ResourceCardActivity.Metrics(true))
+                                        { <option value="@metric">@ResourceCardActivity.Label(metric)</option> }
+                                    </select>
+                                </label>
+                            }
                             <label>Cards per level <input type="number" min="1" max="100" @bind="preferences.MaxCards" @bind:after="Save" /></label>
                             <label>Detail rows <input type="number" min="1" max="100" @bind="preferences.MaxRows" @bind:after="Save" /></label>
                             <label>Table band % <input type="number" min="1" max="100" @bind="preferences.Band" @bind:after="Save" /></label>
