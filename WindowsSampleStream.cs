@@ -66,10 +66,10 @@ internal static class WindowsSampleStream
             using var output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false));
             int partsPerFrame = frameIntervals && collectResources && interval >= 4 ? 2 : 1;
             var duration = TimeSpan.FromSeconds((double)interval / partsPerFrame);
+            using var hostCounters = new WindowsProcessCpu();
             for (long sequence = 1; !count.HasValue || sequence <= count; sequence++)
             {
                 var parts = new PerformanceWindow[partsPerFrame];
-                var hostCounters = new HostProcessCpu();
                 for (int part = 0; part < parts.Length; part++)
                 {
                     var host = CpuProcessSampler.ReadHost(stop.Token, duration, hostCounters);
