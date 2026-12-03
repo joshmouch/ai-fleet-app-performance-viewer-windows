@@ -1,10 +1,20 @@
-"""Bounded I/O samples of a guest's disks: one sample of an ext4/Btrfs guest root (argument `root`) or of one Hyper-V SCSI
-slot (a slot number), or `loop` and slot numbers: one sample of all those slots after another, one JSON line each, for as
-long as the caller reads them. A loop runs one bpftrace at a time over every listed disk, inside the one ssh login that
-started it, instead of a login, a sudo, a Python start and a bpftrace per disk per sample."""
+"""I/O samples of a guest's disks from one long-lived bpftrace. `root` samples an ext4/Btrfs guest root, a number samples
+that Hyper-V SCSI slot, and `loop` streams one JSON line per interval for as long as the caller reads them: `loop root` for
+the guest root, bare `loop` for every Hyper-V SCSI disk of the guest.
 
+The filesystem probes attach once per process. Every SECONDS the program prints its maps, clears them and prints a tick,
+so a sample costs no attach and no detach. Starting a fresh bpftrace for every 6 s sample attached and detached a kretfunc
+trampoline on ext4_file_{read,write}_iter about 600 times an hour, and on 2026-12-01 04:22Z kube-control-1 failed one
+detach (-ENOMEM in bpf_tracing_link_release), oopsed on the next ext4 read through that trampoline and reset
+(panic_on_oops=1)."""
+
+import collections
+import ctypes
 import hashlib
+import queue
+import signal
 import struct
+import threading
 import uuid
 from dataclasses import dataclass
 import json
@@ -19,6 +29,15 @@ import urllib.request
 from pathlib import Path
 
 SECONDS = 6
+# bpftrace compiles and attaches before its BEGIN tick; an interval tick is due every SECONDS.
+ATTACH_SECONDS = 30
+TICK_GRACE_SECONDS = 10
+# A loop looks for added, removed or remounted disks this often; only a changed set of traced filesystems reattaches.
+RESCAN_SECONDS = 60
+# A tracer that cannot attach or stops is retried after this long, doubling to the cap: a failing attach never becomes a
+# per-sample attach.
+RETRY_SECONDS = 30
+RETRY_LIMIT_SECONDS = 600
 MAP_LIMIT = 8192
 DEPTH = 24
 MASK = (1 << 64) - 1
@@ -118,33 +137,44 @@ def guest_bpftrace():
     return str(executable)
 
 
-def select_disk(location):
+def scsi_disks(location=None):
+    """The guest's Hyper-V SCSI disks, or only the one in slot `location`: ({slot: (device path, {dev: mount target})},
+    {slot: why that disk cannot be traced})."""
     devices = read_json(["lsblk", "--tree", "-J", "-o", "PATH,HCTL,MAJ:MIN,TYPE,FSTYPE"])["blockdevices"]
-    matches = []
+    found = collections.defaultdict(list)
     for disk in devices:
         address = (disk.get("hctl") or "").split(":")
-        if disk["type"] != "disk" or len(address) != 4 or address[1:] != ["0", "0", str(location)]:
+        if disk["type"] != "disk" or len(address) != 4 or address[1:3] != ["0", "0"]:
+            continue
+        if location is not None and address[3] != str(location):
             continue
         driver = Path(f"/sys/class/scsi_host/host{address[0]}/proc_name")
         if driver.read_text().strip() == "storvsc_host":
-            matches.append(disk)
-    if len(matches) != 1:
-        raise DiskError(f"Could not uniquely identify Hyper-V SCSI slot {location} in Linux.")
-    disk = matches[0]
+            found[address[3]].append(disk)
+    if location is not None and str(location) not in found:
+        found[str(location)] = []
     filesystem_mounts = read_json(["findmnt", "-J", "-l", "-o", "MAJ:MIN,TARGET,FSROOT"])["filesystems"]
-    roots = {}
-    for device in [disk] + [d for d in disk.get("children", []) if d["type"] == "part"]:
-        if device.get("fstype") != "ext4":
+    disks, errors = {}, {}
+    for slot, matches in found.items():
+        if len(matches) != 1:
+            errors[slot] = f"Could not uniquely identify Hyper-V SCSI slot {slot} in Linux."
             continue
-        number = device["maj:min"]
-        major, minor = map(int, number.split(":"))
-        # Linux dev_t in the kernel is not the userspace stat(2) encoding.
-        dev = (major << 20) | minor
-        targets = [m["target"] for m in filesystem_mounts if m["maj:min"] == number and m["fsroot"] == "/"]
-        roots[dev] = min(targets, key=lambda path: (len(path), path)) if targets else None
-    if not roots:
-        raise DiskError(f"No ext4 filesystem found on {disk['path']}.")
-    return disk["path"], roots
+        disk = matches[0]
+        roots = {}
+        for device in [disk] + [d for d in disk.get("children", []) if d["type"] == "part"]:
+            if device.get("fstype") != "ext4":
+                continue
+            number = device["maj:min"]
+            major, minor = map(int, number.split(":"))
+            # Linux dev_t in the kernel is not the userspace stat(2) encoding.
+            dev = (major << 20) | minor
+            targets = [m["target"] for m in filesystem_mounts if m["maj:min"] == number and m["fsroot"] == "/"]
+            roots[dev] = min(targets, key=lambda path: (len(path), path)) if targets else None
+        if roots:
+            disks[slot] = disk["path"], roots
+        else:
+            errors[slot] = f"No ext4 filesystem found on {disk['path']}."
+    return disks, errors
 
 
 def bpf_program(devices, btrfs=None):
@@ -181,8 +211,7 @@ kretfunc:FILESYSTEM_file_DIRECTION_iter
             }
         }
         if ($tracked) {
-            @DIRECTION[pid, $leaf, $ino, $dev] = sum(retval);
-            @ops_DIRECTION[pid, $leaf, $ino, $dev] = count();
+            @DIRECTION[pid, $leaf, $ino, $dev] = stats(retval);
         } else {
             printf("io|DIRECTION|%d|%llu|%llu|%llu|%llu|%s", pid, $leaf, $ino, (uint64)$dev, (uint64)retval, str($d->d_name.name));
         }
@@ -210,31 +239,83 @@ kretfunc:FILESYSTEM_file_DIRECTION_iter
                      .replace("FILESYSTEM", filesystem).replace("SCOPE", scope)
                      .replace("DEPTH_LIMIT", str(DEPTH)).replace("CACHE_SLOTS", str(MAP_LIMIT))
                      for direction in directions)
-    reported = ["comm"]
-    cleared = ["seen"]
-    for direction in directions:
-        reported.extend([direction, f"ops_{direction}", f"leaf_{direction}", f"total_{direction}", f"process_{direction}"])
-        cleared.append(f"tracked_{direction}")
-    actions = [f"print(@{name});" for name in reported]
-    actions.extend(f"clear(@{name});" for name in reported + cleared)
-    return probes + f"interval:s:{SECONDS} {{ exit(); }}\nEND {{ {' '.join(actions)} }}\n"
+    # The probes keep counting while userspace prints and clears, each map at its own moment. Printing the per-file maps,
+    # then the per-process, then the per-disk ones, and clearing in the reverse order, keeps every interval's per-disk
+    # count a superset of its per-process count and that a superset of its per-file count, so reconciliation adds the
+    # in-between events as "(path unavailable)" instead of going negative. Bytes and operations of one key share a
+    # stats() value, so a file's byte and operation counts come from one read.
+    files = [name for direction in directions for name in (direction, f"leaf_{direction}")]
+    processes = [f"process_{direction}" for direction in directions]
+    disks = [f"total_{direction}" for direction in directions]
+    printed = files + processes + disks + ["comm"]
+    cleared = ["comm"] + disks + processes + files + [f"tracked_{direction}" for direction in directions] + ["seen"]
+    actions = " ".join([f"print(@{name});" for name in printed] + [f"clear(@{name});" for name in cleared])
+    return (probes + 'BEGIN { printf("tick|"); }\n'
+            + f'interval:s:{SECONDS} {{ {actions} printf("tick|"); }}\n')
 
 
-def decode_trace(output):
-    maps = {}
-    nodes = {}
-    overflow = {"read": {}, "write": {}}
-    for line in output.splitlines():
-        if line:
-            event = json.loads(line)
-            if event["type"] in ("map", "stats"):
-                # Newer bpftrace can print the empty maps again after END clears them.
+class Tracer:
+    """One bpftrace over the traced filesystems, read one interval at a time until stopped."""
+
+    def __init__(self, tracer, roots, name_capacity, root_mode, btrfs):
+        options = dict(os.environ, BPFTRACE_MAX_STRLEN=str(name_capacity), BPFTRACE_MAX_MAP_KEYS=str(MAP_LIMIT),
+                       BPFTRACE_PERF_RB_PAGES="128")
+        command = [tracer, "--no-warnings"] if root_mode else [tracer]
+        self.process = subprocess.Popen(command + ["-q", "-f", "json", "-"], stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                                        errors="replace", env=options, preexec_fn=end_with_parent)
+        self.lines = queue.Queue()
+        self.errors = collections.deque(maxlen=5)
+        self.attached = False
+        self.names, self.earlier_names = {}, {}
+        threading.Thread(target=self._read, args=(self.process.stdout, self.lines.put), daemon=True).start()
+        threading.Thread(target=self._read, args=(self.process.stderr, self.errors.append), daemon=True).start()
+        self.process.stdin.write(bpf_program(roots, btrfs))
+        self.process.stdin.close()
+
+    @staticmethod
+    def _read(stream, deliver):
+        for line in stream:
+            deliver(line)
+        deliver(None)
+
+    def interval(self):
+        """The next interval: (maps, path names, overflow records) printed before its tick. The first call returns at the
+        BEGIN tick, once the probes are attached, with nothing traced."""
+        deadline = time.monotonic() + (TICK_GRACE_SECONDS + SECONDS if self.attached else ATTACH_SECONDS)
+        maps = {}
+        overflow = {"read": {}, "write": {}}
+        while True:
+            try:
+                line = self.lines.get(timeout=max(0.0, deadline - time.monotonic()))
+            except queue.Empty:
+                raise DiskError("The guest tracer stopped printing samples.") from None
+            if line is None:
+                try:
+                    self.process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+                detail = next((line.strip()[:240] for line in self.errors if line and line.strip()), "")
+                raise DiskError(("The guest tracer stopped." if self.attached
+                                 else "Could not attach the guest filesystem probes.") + (" " + detail if detail else ""))
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if event.get("type") in ("map", "stats"):
                 maps.update((key, value) for key, value in event["data"].items() if value)
-            if event["type"] == "printf":
+            elif event.get("type") == "printf":
                 kind, _, data = event["data"].partition("|")
+                if kind == "tick":
+                    self.attached = True
+                    # A path event can trail the interval whose counters it names: look names up in this interval and
+                    # the one before it.
+                    names = {**self.earlier_names, **self.names}
+                    self.earlier_names, self.names = self.names, {}
+                    return maps, names, overflow
                 if kind == "name":
                     pointer, inode, parent, parent_inode, name = data.split("|", 4)
-                    nodes[int(pointer) & MASK, int(inode) & MASK] = (
+                    self.names[int(pointer) & MASK, int(inode) & MASK] = (
                         int(parent) & MASK, int(parent_inode) & MASK, name)
                 elif kind == "io":
                     direction, pid, pointer, inode, dev, size, leaf = data.split("|", 6)
@@ -242,11 +323,30 @@ def decode_trace(output):
                     stats = overflow[direction].setdefault(key, [0, 0, leaf])
                     stats[0] += int(size)
                     stats[1] += 1
-    return maps, nodes, overflow
+
+    def stop(self):
+        # The one detach of this tracer's probes.
+        if self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+
+
+_prctl = ctypes.CDLL(None, use_errno=True).prctl
+
+
+def end_with_parent():
+    """Runs in the bpftrace child before exec: the kernel ends it with SIGTERM if this sampler dies, so no tracer outlives
+    the process that reads it."""
+    _prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
 
 
 def report(trace, device, roots, name_capacity, btrfs=None):
-    """The sample of one disk (`device`, its ext4 filesystems `roots`) from one bpftrace run over one or more disks."""
+    """The sample of one disk (`device`, its ext4 filesystems `roots`) from one interval of a bpftrace over one or more
+    disks."""
     maps, nodes, overflow = trace
     processes = maps.get("@comm", {})
 
@@ -282,6 +382,7 @@ def report(trace, device, roots, name_capacity, btrfs=None):
         return "…/" + "/".join(reversed(parts)) if parts else "(path unavailable)"
 
     rows = {}
+    overlapped = False
     for direction, count, size in (("read", "Reads", "ReadBytes"), ("write", "Writes", "WriteBytes")):
         accounted = {}
 
@@ -296,19 +397,20 @@ def report(trace, device, roots, name_capacity, btrfs=None):
             totals[0] += byte_count
             totals[1] += op_count
 
-        # Only this disk's filesystems: one bpftrace run can cover several disks.
-        operations = maps.get(f"@ops_{direction}", {})
+        # Only this disk's filesystems: one bpftrace covers several disks.
         leaves = maps.get(f"@leaf_{direction}", {})
-        for key, byte_count in maps.get(f"@{direction}", {}).items():
+        for key, stats in maps.get(f"@{direction}", {}).items():
             pid, pointer, inode, dev = map(int, key.split(","))
             if dev in roots:
-                add(pid, dev, guest_path(pointer, inode, dev, leaves.get(key)), byte_count, operations.get(key, 0))
+                add(pid, dev, guest_path(pointer, inode, dev, leaves.get(key)), stats["total"], stats["count"])
         for (pid, pointer, inode, dev), (byte_count, op_count, leaf) in overflow[direction].items():
             if dev in roots:
                 add(pid, dev, guest_path(pointer, inode, dev, leaf), byte_count, op_count)
 
-        # Reconcile detail against independent counters, even if bpftrace could
-        # not deliver an overflow record or keep a per-file or per-process key.
+        # Reconcile detail against independent counters, even if bpftrace could not deliver an overflow record or keep a
+        # per-file or per-process key. The probes run while an interval is printed, so an operation that lands between
+        # two counters' reads can reach the detail without its counter: that excess is kept, never subtracted, and
+        # marks the sample limited.
         for key, stats in maps.get(f"@process_{direction}", {}).items():
             pid, dev = map(int, key.split(","))
             if dev not in roots:
@@ -316,20 +418,18 @@ def report(trace, device, roots, name_capacity, btrfs=None):
             used_bytes, used_ops = accounted.get((pid, dev), (0, 0))
             missing_bytes = stats["total"] - used_bytes
             missing_ops = stats["count"] - used_ops
-            if missing_bytes < 0 or missing_ops < 0:
-                raise DiskError("The guest process counters did not reconcile.")
-            if missing_bytes or missing_ops:
-                add(pid, dev, "(path unavailable)", missing_bytes, missing_ops)
+            overlapped |= missing_bytes < 0 or missing_ops < 0
+            if missing_bytes > 0 or missing_ops > 0:
+                add(pid, dev, "(path unavailable)", max(missing_bytes, 0), max(missing_ops, 0))
         disk_totals = [stats for key, stats in maps.get(f"@total_{direction}", {}).items() if int(key) in roots]
         total = {"total": sum(stats["total"] for stats in disk_totals), "count": sum(stats["count"] for stats in disk_totals)}
         missing_bytes = total["total"] - sum(stats[0] for stats in accounted.values())
         missing_ops = total["count"] - sum(stats[1] for stats in accounted.values())
-        if missing_bytes < 0 or missing_ops < 0:
-            raise DiskError("The guest disk counters did not reconcile.")
-        if missing_bytes or missing_ops:
-            add(0, None, "(path unavailable)", missing_bytes, missing_ops)
+        overlapped |= missing_bytes < 0 or missing_ops < 0
+        if missing_bytes > 0 or missing_ops > 0:
+            add(0, None, "(path unavailable)", max(missing_bytes, 0), max(missing_ops, 0))
 
-    limited = any(path == "(path unavailable)" or path.startswith("…/") for _, path in rows)
+    limited = overlapped or any(path == "(path unavailable)" or path.startswith("…/") for _, path in rows)
     return {"Device": device, "Seconds": SECONDS, "Rows": list(rows.values()), "Limited": limited}
 
 
@@ -342,25 +442,10 @@ def block_snapshot(device):
         return None
 
 
-def sample(tracer, devices, name_capacity, root_mode, btrfs=None):
-    """One bpftrace run over every disk in `devices` ({slot or "root": (device path, roots)}): ({slot: sample},
-    {slot: why that disk has no sample}). A run that cannot start raises DiskError."""
-    roots = {dev: root for _, disk_roots in devices.values() for dev, root in disk_roots.items()}
-    options = dict(os.environ, BPFTRACE_MAX_STRLEN=str(name_capacity), BPFTRACE_MAX_MAP_KEYS=str(MAP_LIMIT),
-                   BPFTRACE_PERF_RB_PAGES="128")
-    command = [tracer, "--no-warnings"] if root_mode else [tracer]
-    # A Btrfs block device can serve several independent guests.
-    block_devices = {} if btrfs else devices
-    before = {slot: block_snapshot(device) for slot, (device, _) in block_devices.items()}
-    result = subprocess.run(command + ["-q", "-f", "json", "-"], input=bpf_program(roots, btrfs),
-                            text=True, encoding="utf-8", errors="replace", capture_output=True,
-                            timeout=17, env=options)
-    after = {slot: block_snapshot(device) for slot, (device, _) in block_devices.items()}
-    if result.returncode != 0:
-        lines = result.stderr.strip().splitlines()
-        raise DiskError("Could not attach the guest filesystem probes." + (" " + lines[0][:240] if lines else ""))
-    trace = decode_trace(result.stdout)
-    samples, errors = {}, {}
+def samples(trace, devices, before, after, name_capacity, btrfs=None):
+    """One interval of every disk in `devices` ({slot: (device path, roots)}): ({slot: sample}, {slot: why that disk has
+    no sample}). `before` and `after` are the block counters at the interval's two ticks."""
+    result, errors = {}, {}
     for slot, (device, disk_roots) in devices.items():
         try:
             disk = report(trace, device, disk_roots, name_capacity, btrfs)
@@ -370,62 +455,112 @@ def sample(tracer, devices, name_capacity, root_mode, btrfs=None):
         start, end = before.get(slot), after.get(slot)
         if start and end and end[0] > start[0] and end[1] >= start[1] and end[2] >= start[2]:
             disk.update(DiskSeconds=end[0] - start[0], DiskReadBytes=end[1] - start[1], DiskWriteBytes=end[2] - start[2])
-        samples[slot] = disk
-    return samples, errors
+        result[slot] = disk
+    return result, errors
 
 
 def main():
     loop = sys.argv[1] == "loop"
-    targets = sys.argv[2:] if loop else sys.argv[1:2]
-    root_mode = targets == ["root"]
+    target = (sys.argv[2] if len(sys.argv) > 2 else None) if loop else sys.argv[1]
+    root_mode = target == "root"
     btrfs = None
-    devices, unavailable = {}, {}
-    for target in targets:
-        try:
-            if root_mode:
+
+    def select():
+        """({slot: (device path, roots)}, {slot: why it cannot be traced})."""
+        nonlocal btrfs
+        if root_mode:
+            try:
                 device, roots, btrfs = select_guest_root()
-                devices[target] = device, roots
-            else:
-                devices[target] = select_disk(int(target))
-        except DiskError as error:
-            if not loop:
-                fail(str(error))
-            unavailable[target] = str(error)
+            except DiskError as error:
+                return {}, {"root": str(error)}
+            return {"root": (device, roots)}, {}
+        return scsi_disks(None if target is None else int(target))
+
+    devices, unavailable = select()
+    if not loop and target in unavailable:
+        fail(unavailable[target])
     tracer = guest_bpftrace() if root_mode else shutil.which("bpftrace")
     if tracer is None:
         fail("bpftrace is unavailable in this guest.")
     # The newer compiler cannot load this probe with the larger stack buffer.
     name_capacity = 128 if root_mode else 192
-    if not loop:
-        try:
-            samples, errors = sample(tracer, devices, name_capacity, root_mode, btrfs)
-        except DiskError as error:
-            fail(str(error))
-        if targets[0] in errors:
-            fail(errors[targets[0]])
-        print(json.dumps(samples[targets[0]], separators=(",", ":")))
-        return
-    # One line per run: {"Samples": {slot: sample}, "Errors": {slot: reason}}. A disk that cannot be sampled is reported on
-    # every line and the others keep sampling. The caller ending the ssh session closes this pipe, and the next write ends
-    # the loop (BrokenPipeError), so no run outlives its reader by more than one sample.
-    while True:
-        errors = dict(unavailable)
-        samples = {}
-        if devices:
-            try:
-                samples, failed = sample(tracer, devices, name_capacity, root_mode, btrfs)
-                errors.update(failed)
-            except DiskError as error:
-                errors.update((slot, str(error)) for slot in devices)
-        if not samples:
-            time.sleep(SECONDS)  # nothing traced this run: pace the loop as a run would
-        line = json.dumps({"End": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "Samples": samples, "Errors": {slot: "Guest disk I/O: " + reason for slot, reason in errors.items()}},
+    # A Btrfs block device can serve several independent guests.
+    snapshot = lambda: {} if btrfs else {slot: block_snapshot(device) for slot, (device, _) in devices.items()}
+
+    def emit(traced, errors):
+        # One line per interval: {"Samples": {slot: sample}, "Errors": {slot: reason}}. A disk that cannot be sampled is
+        # reported on every line and the others keep sampling. The caller ending the session closes this pipe, and the
+        # next write ends the loop (BrokenPipeError), so no tracer outlives its reader by more than one interval.
+        line = json.dumps({"End": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "Samples": traced,
+                           "Errors": {slot: "Guest disk I/O: " + reason for slot, reason in errors.items()}},
                           separators=(",", ":"))
         sys.stdout.write(line + "\n")
         sys.stdout.flush()
 
+    retry = RETRY_SECONDS
+    while True:
+        traced_roots = {dev: root for _, disk_roots in devices.values() for dev, root in disk_roots.items()}
+        failure = None
+        if traced_roots:
+            session = Tracer(tracer, traced_roots, name_capacity, root_mode, btrfs)
+            try:
+                session.interval()
+                before = snapshot()
+                rescan = time.monotonic() + RESCAN_SECONDS
+                while True:
+                    trace = session.interval()
+                    after = snapshot()
+                    traced, errors = samples(trace, devices, before, after, name_capacity, btrfs)
+                    if not loop:
+                        if target in errors:
+                            fail(errors[target])
+                        print(json.dumps(traced[target], separators=(",", ":")))
+                        return
+                    errors.update(unavailable)
+                    emit(traced, errors)
+                    before, retry = after, RETRY_SECONDS
+                    if time.monotonic() >= rescan:
+                        rescan = time.monotonic() + RESCAN_SECONDS
+                        try:
+                            found, unavailable = select()
+                        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                            continue  # keep tracing what is attached; look again next time
+                        # Mount targets can change in place; only another set of filesystems needs other probes.
+                        same = {dev for _, roots in found.values() for dev in roots} == set(traced_roots)
+                        devices = found
+                        if not same:
+                            break
+                        traced_roots = {dev: root for _, roots in devices.values() for dev, root in roots.items()}
+            except DiskError as error:
+                if not loop:
+                    fail(str(error))
+                failure = str(error)
+            finally:
+                session.stop()
+            if failure is None:
+                continue
+        # Nothing to trace, or the tracer failed: report why each interval, and look again (and reattach) only after the
+        # retry delay, doubling while it keeps failing.
+        errors = dict(unavailable)
+        if failure:
+            errors.update((slot, failure) for slot in devices)
+        resume = time.monotonic() + retry
+        while time.monotonic() < resume:
+            emit({}, errors)
+            time.sleep(SECONDS)
+        if failure:
+            retry = min(retry * 2, RETRY_LIMIT_SECONDS)
+        devices, unavailable = select()
+
+
+def stop_on_signal(number, _frame):
+    # SIGTERM or SIGHUP from the session's end: unwind so the tracer is stopped, not left to its parent-death signal.
+    raise SystemExit(128 + number)
+
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, stop_on_signal)
+    signal.signal(signal.SIGHUP, stop_on_signal)
     try:
         main()
     except BrokenPipeError:
