@@ -137,22 +137,6 @@ internal static class VmDiskIo
         return null;
     }
 
-    /// <summary>The one reader of the JSON the guest and Hyper-V scripts print: text that is not the promised JSON, or is
-    /// JSON null, fails with <paramref name="failure"/> instead of a parser or null-reference exception.</summary>
-    private static T Deserialize<T>(string json, string failure) where T : class
-    {
-        try { return JsonSerializer.Deserialize<T>(json) ?? throw new InvalidOperationException(failure); }
-        catch (JsonException) { throw new InvalidOperationException(failure); }
-    }
-
-    private static GuestIoSample ParseGuestIo(string json, string failure)
-    {
-        var sample = Deserialize<GuestIoSample>(json, failure);
-        if (sample.Rows == null || Array.IndexOf(sample.Rows, null) >= 0)
-            throw new InvalidOperationException(failure);
-        return sample;
-    }
-
     public static string Normalize(string path)
     {
         if (path.StartsWith(@"\\?\", StringComparison.Ordinal) || path.StartsWith(@"\??\", StringComparison.Ordinal))
@@ -163,24 +147,59 @@ internal static class VmDiskIo
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, GuestDiskSession> DiskSessions =
         new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>The next guest I/O sample of one disk. A Hyper-V guest's disks share one long-lived ssh session per VM, in
-    /// which one Python loop runs one bpftrace at a time over every disk being watched (GuestDiskIo.py loop): a sample costs
-    /// no ssh login, sudo or Python start, and the guest runs one bpftrace, not one per disk. Each watched disk used to open
-    /// its own login and bpftrace back to back, about 20 at once on the cluster nodes (2026-11-12), and every login ran the
-    /// guest's whole login message of the day.</summary>
+    /// <summary>The next guest I/O sample of one disk. Every disk of a guest (a Hyper-V VM's SCSI disks, a WSL distro's root)
+    /// is read from one long-lived session per guest: one ssh or wsl process running GuestDiskIo.py loop, whose one bpftrace
+    /// stays attached for the session and prints every disk each interval. Each watched disk used to open its own login and
+    /// bpftrace back to back, about 20 at once on the cluster nodes (2026-11-12). The loop that replaced them started a
+    /// fresh bpftrace every 6 s and restarted whenever a disk joined or left, and that attach and detach churn panicked
+    /// kube-control-1 on 2026-12-01.</summary>
     public static async Task<GuestIoSample> Sample(VmDisk disk, CancellationToken cancellation)
     {
+        Func<GuestDiskSession> open;
         if (disk.WslDistro != null)
-            return await ReadWslDisk(disk.WslDistro, cancellation).ConfigureAwait(false);
-        if (disk.Controller != "SCSI" || !disk.SingleScsiController)
-            throw new InvalidOperationException("Guest disk matching requires a VM with one Hyper-V SCSI controller.");
-        if (!IsGuestAddress(disk.VMName) || disk.Location < 0 || disk.Location > 63)
-            throw new InvalidOperationException("This VM does not have a supported guest address.");
-        var target = GuestSshArguments(disk.VMName);
+        {
+            string distro = disk.WslDistro;
+            var running = await CpuProcessSampler.ReadRunningWslNames(cancellation).ConfigureAwait(false);
+            if (!running.Contains(distro))
+                throw new InvalidOperationException($"WSL distribution {distro} is stopped.");
+            const string command = """
+                if [ ! -x /usr/bin/python3 ]; then
+                    if ! command -v apt-get >/dev/null; then
+                        echo 'Guest disk I/O: Python 3 is required and this distro has no apt-get.' >&2
+                        exit 1
+                    fi
+                    if ! apt-get -qq update </dev/null >&2 ||
+                       ! DEBIAN_FRONTEND=noninteractive apt-get -qq -y --no-install-recommends install python3 ca-certificates </dev/null >&2; then
+                        echo 'Guest disk I/O: Could not install Python 3 in WSL.' >&2
+                        exit 1
+                    fi
+                fi
+                exec /usr/bin/python3 -I - loop root
+                """;
+            // The first line can wait for Python's installation and the pinned bpftrace's download.
+            open = () => new GuestDiskSession(CpuProcessSampler.Wsl,
+                new[] { "--distribution", distro, "--user", "root", "--exec", "/bin/sh", "-c", command.Replace("\r\n", "\n") },
+                TimeSpan.FromSeconds(120),
+                (_, _) => $"Could not run the WSL disk sampler in {distro}. It requires Python 3 and bpftrace.");
+        }
+        else
+        {
+            if (disk.Controller != "SCSI" || !disk.SingleScsiController)
+                throw new InvalidOperationException("Guest disk matching requires a VM with one Hyper-V SCSI controller.");
+            if (!IsGuestAddress(disk.VMName) || disk.Location < 0 || disk.Location > 63)
+                throw new InvalidOperationException("This VM does not have a supported guest address.");
+            string vmName = disk.VMName;
+            var target = GuestSshArguments(vmName);
+            open = () => new GuestDiskSession(SshExecutable,
+                target.Concat(new[] { "sudo", "-n", "/usr/bin/python3", "-I", "-", "loop" }).ToArray(),
+                TimeSpan.FromSeconds(45),
+                (exitCode, tail) => exitCode == 255 ? GuestSshUnreachable(vmName)
+                    : $"The VM {vmName} closed the guest I/O sampling connection." + (tail.Length > 0 ? " ssh: " + tail : ""));
+        }
         while (true)
         {
-            var session = DiskSessions.GetOrAdd(disk.VMName, name => new GuestDiskSession(name));
-            try { return await session.Sample(target, disk.Location, cancellation).ConfigureAwait(false); }
+            var session = DiskSessions.GetOrAdd(disk.VMName, _ => open());
+            try { return await session.Sample(DiskKey(disk), cancellation).ConfigureAwait(false); }
             catch (GuestDiskSession.EndedException)
             {
                 // Its last disk was released while this one joined: drop that instance and start a fresh session.
@@ -189,55 +208,64 @@ internal static class VmDiskIo
         }
     }
 
-    /// <summary>A disk no longer watched leaves its VM's session; the session runs without it from its next sample, and the
-    /// last disk to leave ends the session and its ssh process tree.</summary>
+    /// <summary>A disk no longer watched leaves its guest's session; the last disk to leave ends the session and its process
+    /// tree, which detaches the guest's probes.</summary>
     public static void ReleaseDisk(VmDisk disk)
     {
-        if (disk.WslDistro != null || !DiskSessions.TryGetValue(disk.VMName, out var session))
+        if (!DiskSessions.TryGetValue(disk.VMName, out var session))
             return;
-        if (session.Release(disk.Location))
+        if (session.Release(DiskKey(disk)))
             DiskSessions.TryRemove(new KeyValuePair<string, GuestDiskSession>(disk.VMName, session));
     }
 
-    /// <summary>One run of the guest loop: a sample per disk, or why a disk has none (the others still sample).</summary>
+    /// <summary>The disk's key in the guest loop's lines: its Hyper-V SCSI slot, or "root" for a WSL distro.</summary>
+    private static string DiskKey(VmDisk disk) =>
+        disk.WslDistro != null ? "root" : disk.Location.ToString(CultureInfo.InvariantCulture);
 
-    private sealed class GuestDiskSession(string vmName)
+    /// <summary>One guest's loop: a line per interval with a sample per disk, or why a disk has none. The loop traces every
+    /// disk of the guest, so a disk joining or leaving never restarts it (or reattaches the guest's probes); a failed or
+    /// stalled loop is ended and the next sample opens a new one.</summary>
+    private sealed class GuestDiskSession(string executable, string[] arguments, TimeSpan firstLine,
+        Func<int?, string, string> closed)
     {
         public sealed class EndedException() : Exception("The guest disk session has ended.");
 
+        // An interval is 6 s. The guest bounds its probes' attach at 30 s and each later tick at 16 s, and keeps printing a
+        // line per interval while its tracer cannot run.
+        private static readonly TimeSpan NextLine = TimeSpan.FromSeconds(30);
         private const int ErrorTailLines = 5;
         private readonly object sync = new();
-        private readonly SortedSet<int> wanted = new();
+        private readonly HashSet<string> wanted = new(StringComparer.Ordinal);
         private readonly Queue<string> errorTail = new();
-        private int[] running = Array.Empty<int>();
         private Process process;
+        private bool delivered;
         private TaskCompletionSource<GuestDiskLine> next = NewTick();
         private bool ended;
 
         private static TaskCompletionSource<GuestDiskLine> NewTick() =>
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        /// <summary>The next sample of <paramref name="location"/>. The disk joins the session; a session whose loop does not
-        /// cover every wanted disk is restarted with all of them, and its waiters take the restarted loop's first line.</summary>
-        public async Task<GuestIoSample> Sample(string[] target, int location, CancellationToken cancellation)
+        /// <summary>The next sample of the disk <paramref name="key"/>; the disk joins the session.</summary>
+        public async Task<GuestIoSample> Sample(string key, CancellationToken cancellation)
         {
-            string key = location.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            // A line from a loop started before this disk joined does not hold it; the restarted loop's next line does.
+            // A line without the disk can come from before the guest saw it (the loop looks for added disks each minute).
             for (int attempt = 0; attempt < 3; attempt++)
             {
                 Task<GuestDiskLine> tick;
+                TimeSpan wait;
                 lock (sync)
                 {
                     if (ended) throw new EndedException();
                     cancellation.ThrowIfCancellationRequested();
-                    wanted.Add(location);
-                    if (process == null || process.HasExited || !running.SequenceEqual(wanted))
-                        Open(target);
+                    wanted.Add(key);
+                    if (process == null || process.HasExited)
+                        Open();
                     tick = next.Task;
+                    // The first line includes the login and the probes' attach.
+                    wait = delivered ? NextLine : firstLine;
                 }
                 GuestDiskLine run;
-                // A run is 6 s of tracing plus bpftrace's start; the guest script bounds one run at 17 s.
-                try { run = await tick.WaitAsync(TimeSpan.FromSeconds(30), cancellation).ConfigureAwait(false); }
+                try { run = await tick.WaitAsync(wait, cancellation).ConfigureAwait(false); }
                 catch (TimeoutException)
                 {
                     Restart();
@@ -248,18 +276,18 @@ internal static class VmDiskIo
                 if (run.Samples.TryGetValue(key, out var sample))
                     return sample;
             }
-            throw new InvalidOperationException("The VM returned no guest I/O sample for this disk.");
+            throw new InvalidOperationException("The guest returned no I/O sample for this disk.");
         }
 
         /// <summary>Removes a disk; true when it was the last one and the session has ended.</summary>
-        public bool Release(int location)
+        public bool Release(string key)
         {
             Process old;
             TaskCompletionSource<GuestDiskLine> pending;
             lock (sync)
             {
-                wanted.Remove(location);
-                if (wanted.Count > 0) return false; // the next sample restarts the loop without it
+                wanted.Remove(key);
+                if (wanted.Count > 0) return false; // the loop keeps tracing it; its samples are just not read
                 ended = true;
                 old = process; process = null; pending = next;
             }
@@ -268,7 +296,7 @@ internal static class VmDiskIo
             return true;
         }
 
-        /// <summary>Ends the current loop after a failed or stalled sample; the next sample opens a new one.</summary>
+        /// <summary>Ends the current loop after a stalled sample; the next sample opens a new one.</summary>
         private void Restart()
         {
             Process old;
@@ -284,19 +312,18 @@ internal static class VmDiskIo
             old?.Dispose();
         }
 
-        /// <summary>Starts the loop over every wanted disk. Called under <c>sync</c>.</summary>
-        private void Open(string[] target)
+        /// <summary>Starts the guest loop. Called under <c>sync</c>.</summary>
+        private void Open()
         {
             Stop(process);
-            running = wanted.ToArray();
-            var start = new ProcessStartInfo(SshExecutable)
+            delivered = false;
+            var start = new ProcessStartInfo(executable)
             {
                 CreateNoWindow = true, UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true,
                 RedirectStandardError = true, StandardInputEncoding = ScriptEncoding,
                 StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
             };
-            foreach (string argument in target.Concat(new[] { "sudo", "-n", "/usr/bin/python3", "-I", "-", "loop" })
-                .Concat(running.Select(slot => slot.ToString(System.Globalization.CultureInfo.InvariantCulture))))
+            foreach (string argument in arguments)
                 start.ArgumentList.Add(argument);
             var started = Process.Start(start);
             process = started;
@@ -330,20 +357,21 @@ internal static class VmDiskIo
                     catch (JsonException) { parsed = null; }
                     if (parsed?.Samples == null || parsed.Samples.Values.Any(s => s?.Rows == null || Array.IndexOf(s.Rows, null) >= 0))
                     {
-                        failure = new InvalidOperationException("The VM returned no guest I/O sample.");
+                        failure = new InvalidOperationException("The guest returned no I/O sample.");
                         break;
                     }
                     TaskCompletionSource<GuestDiskLine> done;
                     lock (sync)
                     {
                         if (!ReferenceEquals(process, started)) return; // a replaced loop's late line is not this session's
+                        delivered = true;
                         done = next; next = NewTick();
                     }
                     done.TrySetResult(parsed);
                 }
             }
             catch (Exception e) when (e is IOException or ObjectDisposedException or InvalidOperationException) { }
-            // Let ssh exit and its stderr drain before the cause is read.
+            // Let the process exit and its stderr drain before the cause is read.
             try
             {
                 using var settle = new CancellationTokenSource(TimeSpan.FromSeconds(2));
@@ -358,51 +386,15 @@ internal static class VmDiskIo
                 if (failure == null)
                 {
                     string guest = errorTail.FirstOrDefault(line => line.StartsWith("Guest disk I/O: ", StringComparison.Ordinal));
-                    bool unreachable = false;
-                    try { unreachable = started.HasExited && started.ExitCode == 255; }
+                    int? exitCode = null;
+                    try { if (started.HasExited) exitCode = started.ExitCode; }
                     catch (InvalidOperationException) { }
-                    failure = new InvalidOperationException(guest?.TrimEnd() ?? (unreachable ? GuestSshUnreachable(vmName)
-                        : $"The VM {vmName} closed the guest I/O sampling connection." +
-                          (errorTail.Count > 0 ? " ssh: " + string.Join(" | ", errorTail) : "")));
+                    failure = new InvalidOperationException(guest?.TrimEnd() ?? closed(exitCode, string.Join(" | ", errorTail)));
                 }
             }
             pending.TrySetException(failure);
             Stop(started);
         }
-    }
-
-    private static async Task<GuestIoSample> ReadWslDisk(string distro, CancellationToken cancellation)
-    {
-        const string command = """
-            if [ ! -x /usr/bin/python3 ]; then
-                if ! command -v apt-get >/dev/null; then
-                    echo 'Guest disk I/O: Python 3 is required and this distro has no apt-get.' >&2
-                    exit 1
-                fi
-                if ! apt-get -qq update </dev/null >&2 ||
-                   ! DEBIAN_FRONTEND=noninteractive apt-get -qq -y --no-install-recommends install python3 ca-certificates </dev/null >&2; then
-                    echo 'Guest disk I/O: Could not install Python 3 in WSL.' >&2
-                    exit 1
-                fi
-            fi
-            exec /usr/bin/python3 -I - root
-            """;
-        var running = await CpuProcessSampler.ReadRunningWslNames(cancellation).ConfigureAwait(false);
-        if (!running.Contains(distro))
-            throw new InvalidOperationException($"WSL distribution {distro} is stopped.");
-        string code = ReadScript("GuestDiskIo.py");
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
-        deadline.CancelAfter(TimeSpan.FromSeconds(120));
-        var result = await Run(CpuProcessSampler.Wsl,
-            new[] { "--distribution", distro, "--user", "root", "--exec", "/bin/sh", "-c", command.Replace("\r\n", "\n") },
-            code, deadline.Token).ConfigureAwait(false);
-        if (result.ExitCode != 0)
-        {
-            string error = result.Error.Split('\n').FirstOrDefault(line => line.StartsWith("Guest disk I/O: ", StringComparison.Ordinal));
-            throw new InvalidOperationException(error?.TrimEnd() ??
-                $"Could not run the WSL disk sampler in {distro}. It requires Python 3 and bpftrace.");
-        }
-        return ParseGuestIo(result.Output, "WSL returned no guest disk sample.");
     }
 
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, GuestCpuSession> CpuSessions =
