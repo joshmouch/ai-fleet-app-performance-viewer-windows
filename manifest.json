@@ -1,0 +1,42 @@
+{
+  "clone": "/Users/josh/Code/joshmouch/ai-fleet-app-performance-viewer-windows",
+  "remote": "origin",
+  "defaultBranch": "main",
+  "defaultTip": "c628eb68e284eca42f319740e9fe2d8bbb535381",
+  "covered": [
+    {
+      "ref": "refs/heads/salvage/2026-12-05/pr-execution-history-c0f9933b783e",
+      "sha": "c0f9933b783e3e0034a1c76c35a7f91c761551be",
+      "kind": "pr",
+      "reason": "every path it changed was rewritten on main since 9828f6c3ec93; latest: c628eb68e284",
+      "withdrawal": {
+        "base": "9828f6c3ec93020a364f2e721a805053ba0b7c11",
+        "supersededBy": "c628eb68e284eca42f319740e9fe2d8bbb535381",
+        "paths": [
+          {
+            "path": "Checks/Program.cs",
+            "baseBlob": "b4c955a6fc7e92b9e55ff6b30c245650d23db8ce",
+            "contributionBlob": "617277ceda283ec17fc484369239acfd3b3f3c89",
+            "mainBlob": "58b1fdea39474a61cf1dafd8b2e92a29dff3c11e"
+          },
+          {
+            "path": "Core/ExecutionProcessWindow.cs",
+            "baseBlob": null,
+            "contributionBlob": "654697c26ca44741dc062c47cd64534f8087679c",
+            "mainBlob": "654697c26ca44741dc062c47cd64534f8087679c"
+          },
+          {
+            "path": "Web/ClickHouseFileHistory.cs",
+            "baseBlob": "c0673c9ce926b53c9af918795839b6935cc68245",
+            "contributionBlob": "d94c06be37bf338d2d9d8fbf0a70d9b69b6b62ed",
+            "mainBlob": "64e60f116d0afc2f224d74020c90e99eed57700f"
+          }
+        ],
+        "residuePatch": "diff --git a/Checks/Program.cs b/Checks/Program.cs\nindex 58b1fdea39474a61cf1dafd8b2e92a29dff3c11e..617277ceda283ec17fc484369239acfd3b3f3c89 100644\n--- a/Checks/Program.cs\n+++ b/Checks/Program.cs\n@@ -4,33 +4,6 @@ if (args is [\"--disk-conformance\", var viewer])\n     return;\n }\n \n-// Prevent a WMI process query from re-entering a collector refresh, regardless of\n-// whether it is reached through CPU, disk attribution, or command-line display.\n-var checks = typeof(WindowsDiskConformance).Assembly;\n-var collectorSources = checks.GetManifestResourceNames()\n-    .Where(name => name.StartsWith(\"CollectorSource/\", StringComparison.Ordinal)).ToArray();\n-Check(collectorSources.Contains(\"CollectorSource/CpuProcessSampler.cs\"), \"collector sources are present\");\n-foreach (string source in collectorSources)\n-{\n-    using var reader = new StreamReader(checks.GetManifestResourceStream(source)!);\n-    Check(!reader.ReadToEnd().Contains(\"Win32_Process\", StringComparison.OrdinalIgnoreCase),\n-        \"no WMI process query in \" + source);\n-}\n-if (OperatingSystem.IsWindows())\n-{\n-    var hostCpu = new HostProcessCpu();\n-    var self = hostCpu.Snapshot.Single(entry => entry.Pid == Environment.ProcessId);\n-    Check(self.ParentPid > 0 && WindowsProcesses.TryReadCpu(self.Pid, out _, out _),\n-        \"the CPU baseline includes native process and parent identities\");\n-    using var current = System.Diagnostics.Process.GetCurrentProcess();\n-    long started = current.StartTime.ToUniversalTime().Ticks;\n-    Check(!string.IsNullOrWhiteSpace(WindowsProcesses.ReadCommandLine(self.Pid, self.Name, started)) &&\n-          WindowsProcesses.ReadCommandLine(self.Pid, self.Name, started - TimeSpan.TicksPerSecond) == null,\n-        \"native command lines preserve PID creation-time identity\");\n-    hostCpu.Next(Environment.ProcessorCount);\n-    Check(hostCpu.Snapshot.Any(entry => entry == self), \"the next CPU refresh also uses a native process snapshot\");\n-}\n-\n // Exercise the same public contract and reconciliation the clients consume.\n var unknown = new FileIoKey(4, \"System\", \"\");\n var backing = new FileIoKey(4, \"System\", @\"D:\\vm\\disk.vhdx\");\ndiff --git a/Web/ClickHouseFileHistory.cs b/Web/ClickHouseFileHistory.cs\nindex 64e60f116d0afc2f224d74020c90e99eed57700f..d94c06be37bf338d2d9d8fbf0a70d9b69b6b62ed 100644\n--- a/Web/ClickHouseFileHistory.cs\n+++ b/Web/ClickHouseFileHistory.cs\n@@ -68,17 +68,15 @@ public sealed class ClickHouseFileHistory : IFileHistory\n         return window;\n     }\n \n-    /// <summary>The newest minute of the place's process rows ending at or before the requested time, within the lookback. A byte\n-    /// counter is summed only where it was measured: absent cells read NULL and a gap-affected series writes -1, so both are skipped.</summary>\n+    /// <summary>The newest minute of the place's process rows ending at or before the requested time, within the lookback.</summary>\n     private async Task<StoredFileWindow?> ReadExecutionAsync(Source s, Uri url, CancellationToken stop)\n     {\n         const string sql = $$\"\"\"\n             WITH (SELECT max(toStartOfMinute(ended_at)) FROM {{ExecutionProcessWindow.Table}}\n                   WHERE place = {host:String} AND level = 'process' AND ended_at > {from:DateTime64(3)} AND ended_at <= {to:DateTime64(3)}\n-                    AND (usage['storageReadBytes.total'] >= 0 OR usage['storageWriteBytes.total'] >= 0)) AS minute\n+                    AND (mapContains(usage, 'storageReadBytes.total') OR mapContains(usage, 'storageWriteBytes.total'))) AS minute\n             SELECT toUInt32OrZero(extract(bounded_process_run_id, '/([0-9]+)@')) AS pid, any(action) AS process,\n-              toInt64(sum(if(usage['storageReadBytes.total'] >= 0, usage['storageReadBytes.total'], 0))) AS readBytes,\n-              toInt64(sum(if(usage['storageWriteBytes.total'] >= 0, usage['storageWriteBytes.total'], 0))) AS writeBytes,\n+              toInt64(sum(ifNull(usage['storageReadBytes.total'], 0))) AS readBytes, toInt64(sum(ifNull(usage['storageWriteBytes.total'], 0))) AS writeBytes,\n               toString(min(started_at)) AS start, toString(max(ended_at)) AS end\n             FROM {{ExecutionProcessWindow.Table}}\n             WHERE place = {host:String} AND level = 'process' AND toStartOfMinute(ended_at) = minute\n"
+      }
+    }
+  ],
+  "kept": [],
+  "apply": true,
+  "at": "2026-12-05T20:12:12.112Z"
+}
