@@ -1,14 +1,15 @@
 {
   "recipes": [
-    "dotnet-repo"
+    "dotnet-repo",
+    "host-build"
   ],
   "buildOutcomes": {
-    "image": {
-      "kind": "image",
+    "host-package-windows-x64": {
+      "kind": "package",
       "recipe": "dotnet-repo",
       "project": ".",
       "output": {
-        "operation": "build"
+        "operation": "publish"
       }
     }
   }
