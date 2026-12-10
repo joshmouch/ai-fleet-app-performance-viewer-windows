@@ -5,15 +5,15 @@ PackageLocale: en-US
 Publisher: open.agency
 PublisherUrl: https://open.agency
 PackageName: AI Fleet Cluster Performance Viewer
-PackageUrl: https://github.com/joshmouch/ai-fleet-app-performance-viewer-windows
+PackageUrl: https://github.com/joshmouch/ai-fleet-app-performance-viewer-windows-dotnet
 License: MIT
-LicenseUrl: https://github.com/joshmouch/ai-fleet-app-performance-viewer-windows/blob/main/LICENSE
+LicenseUrl: https://github.com/joshmouch/ai-fleet-app-performance-viewer-windows-dotnet/blob/main/LICENSE
 ShortDescription: View CPU and disk activity on an AI Fleet cluster host, from host volume to VHDX, VM and guest process.
 Tags:
 - ai-fleet
 - open-agency
 - performance
 - windows
-ReleaseNotesUrl: https://github.com/joshmouch/ai-fleet-app-performance-viewer-windows/releases/tag/v1.0.6
+ReleaseNotesUrl: https://github.com/joshmouch/ai-fleet-app-performance-viewer-windows-dotnet/releases/tag/v1.0.6
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0
