@@ -1,0 +1,15 @@
+{
+  "recipes": [
+    "dotnet-repo"
+  ],
+  "buildOutcomes": {
+    "image": {
+      "kind": "image",
+      "recipe": "dotnet-repo",
+      "project": ".",
+      "output": {
+        "operation": "build"
+      }
+    }
+  }
+}
